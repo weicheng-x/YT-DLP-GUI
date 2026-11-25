@@ -1,0 +1,26 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build & packaging artifacts
+build/
+dist/
+*.spec.bak
+
+# Local user runtime configuration (contains local paths)
+config.json
+**/config.json
+
+# Python caches & test/lint state
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Logs & temporary downloads
+*.log
+*.part
+*.ytdl

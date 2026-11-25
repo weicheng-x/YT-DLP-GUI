@@ -1,0 +1,82 @@
+"""Tests for AppConfig persistence/PII-free defaults and DownloadManager queue limits."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+from PySide6.QtCore import QCoreApplication
+
+from app.config import AppConfig
+from app.models import DownloadRequest
+from app.services.download_manager import DownloadManager
+
+
+def test_app_config_default_output_dir_is_empty_and_resolves_dynamically(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    with patch.object(AppConfig, "config_file_path", return_value=cfg_path):
+        cfg = AppConfig()
+        assert cfg.default_output_dir == ""
+        assert Path(cfg.resolved_output_dir()).name
+        cfg.save()
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert raw["default_output_dir"] == ""
+        loaded = AppConfig.load()
+        assert loaded.default_output_dir == ""
+
+
+def test_app_config_handles_corrupted_json(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text("{broken json", encoding="utf-8")
+    with patch.object(AppConfig, "config_file_path", return_value=cfg_path):
+        loaded = AppConfig.load()
+        assert isinstance(loaded, AppConfig)
+
+
+def test_download_manager_concurrency_deduplication_and_cancel(tmp_path: Path) -> None:
+    app = QCoreApplication.instance() or QCoreApplication([])
+    assert app is not None
+
+    manager = DownloadManager(max_concurrent=1)
+    started_jobs: list[str] = []
+
+    def fake_start(job_id: str) -> None:
+        job = manager.get_job(job_id)
+        assert job is not None
+        job.status = "Downloading (0.0%)"
+        manager._active_workers[job_id] = None  # type: ignore[assignment]
+        started_jobs.append(job_id)
+        manager.job_updated.emit(job)
+
+    with patch.object(manager, "_start_job", side_effect=fake_start):
+        req1 = DownloadRequest(
+            url="https://example.com/1",
+            output_path=str(tmp_path / "same.mkv"),
+            force_overwrite=True,
+        )
+        req2 = DownloadRequest(
+            url="https://example.com/2",
+            output_path=str(tmp_path / "same.mkv"),
+            force_overwrite=True,
+        )
+        job1 = manager.enqueue(req1, "Video 1", "1080p", "yt-dlp")
+        job2 = manager.enqueue(req2, "Video 2", "1080p", "yt-dlp")
+
+        # Slot 1 active, slot 2 queued
+        assert started_jobs == [job1.job_id]
+        assert job1.status == "Downloading (0.0%)"
+        assert job2.status == "Queued"
+        # Concurrent target deduplication must rename job2's file path
+        assert Path(job2.request.output_path) == tmp_path / "same (1).mkv"
+
+        # Cancel queued job2
+        manager.cancel_job(job2.job_id)
+        assert job2.status == "Cancelled"
+        assert manager.retry_job(job2.job_id, "yt-dlp") is True
+        assert job2.status == "Queued"
+
+        # Finish job1 -> job2 should immediately start
+        manager._on_worker_finished(job1.job_id, True, "Done")
+        assert job1.status == "Done"
+        assert started_jobs == [job1.job_id, job2.job_id]

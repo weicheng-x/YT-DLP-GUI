@@ -1,0 +1,127 @@
+"""Pure parsers for yt-dlp progress templates, aria2c output, and post-processing lines."""
+
+from __future__ import annotations
+
+import re
+
+from app.models import ProgressInfo
+
+ARIA2_RE = re.compile(
+    r"([0-9.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)\s*/\s*([0-9.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)"
+    r"(?:\((\d+)%\))?.*?(?:DL:([0-9.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB))?",
+    re.IGNORECASE,
+)
+
+UNIT_MULTIPLIERS: dict[str, int] = {
+    "b": 1,
+    "kb": 1000,
+    "kib": 1024,
+    "mb": 1000**2,
+    "mib": 1024**2,
+    "gb": 1000**3,
+    "gib": 1024**3,
+}
+
+_MERGER_DEST_RE = re.compile(r'\[Merger\]\s+Merging formats into\s+"(.+)"')
+_DOWNLOAD_DEST_RE = re.compile(r"\[download\]\s+Destination:\s+(.+)")
+
+
+def _to_float(val: str) -> float | None:
+    cleaned = val.strip()
+    if not cleaned or cleaned in ("NA", "None", "none", "N/A"):
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _to_int(val: str) -> int:
+    num = _to_float(val)
+    return int(num) if num is not None and num >= 0 else 0
+
+
+def _parse_size(num: str, unit: str) -> float:
+    return float(num) * UNIT_MULTIPLIERS.get(unit.lower(), 1)
+
+
+def apply_progress_payload(payload: str, progress: ProgressInfo) -> None:
+    """Update ProgressInfo in place from a structured __PROGRESS__| line."""
+    parts = payload.split("|")
+    if len(parts) < 6:
+        return
+
+    downloaded = _to_float(parts[0])
+    total = _to_float(parts[1]) or _to_float(parts[2])
+    speed = _to_float(parts[3])
+    percent_str = parts[4].replace("%", "").strip()
+    status = parts[5].strip()
+    frag_idx = _to_int(parts[6]) if len(parts) > 6 else 0
+    frag_cnt = _to_int(parts[7]) if len(parts) > 7 else 0
+
+    if downloaded is not None:
+        progress.downloaded_bytes = downloaded
+    if total is not None and total > 0:
+        progress.total_bytes = total
+    if speed is not None:
+        progress.speed_bytes = speed
+    progress.fragment_index = frag_idx
+    progress.fragment_count = frag_cnt
+
+    pct = _to_float(percent_str)
+    if pct is not None:
+        progress.percent = max(0.0, min(100.0, pct))
+    elif progress.total_bytes > 0:
+        progress.percent = min(100.0, progress.downloaded_bytes / progress.total_bytes * 100.0)
+    elif frag_cnt > 0 and frag_idx > 0:
+        progress.percent = max(0.0, min(100.0, frag_idx / frag_cnt * 100.0))
+
+    if status == "finished":
+        progress.status = "Finalizing..."
+        progress.percent = 100.0
+    elif status == "downloading":
+        if frag_cnt > 0 and frag_idx > 0 and progress.total_bytes <= 0:
+            progress.status = f"Downloading (frag {frag_idx}/{frag_cnt}, {progress.percent:.1f}%)"
+        else:
+            progress.status = f"Downloading ({progress.percent:.1f}%)"
+
+
+def apply_aria2_line(line: str, progress: ProgressInfo) -> bool:
+    """Update ProgressInfo from aria2c console summary line; return True if matched."""
+    match = ARIA2_RE.search(line)
+    if not match:
+        return False
+    progress.downloaded_bytes = _parse_size(match.group(1), match.group(2))
+    progress.total_bytes = _parse_size(match.group(3), match.group(4))
+    if match.group(5):
+        progress.percent = float(match.group(5))
+    elif progress.total_bytes > 0:
+        progress.percent = min(100.0, progress.downloaded_bytes / progress.total_bytes * 100.0)
+    if match.group(6) and match.group(7):
+        progress.speed_bytes = _parse_size(match.group(6), match.group(7))
+    progress.status = f"Downloading ({progress.percent:.1f}%)"
+    return True
+
+
+def detect_postprocess_status(line: str) -> str | None:
+    """Map yt-dlp stage log tags to concise user-facing status labels."""
+    if "[EmbedSubtitle]" in line:
+        return "Embedding subtitles..."
+    if "[Merger]" in line:
+        return "Merging..."
+    if "[Metadata]" in line or "[EmbedThumbnail]" in line:
+        return "Post-processing..."
+    if "[ExtractAudio]" in line or "[Fixup" in line:
+        return "Processing..."
+    return None
+
+
+def detect_destination_path(line: str) -> str | None:
+    """Extract output file path from yt-dlp Merger or Download destination lines."""
+    merger = _MERGER_DEST_RE.search(line)
+    if merger:
+        return merger.group(1).strip()
+    dest = _DOWNLOAD_DEST_RE.search(line)
+    if dest:
+        return dest.group(1).strip()
+    return None

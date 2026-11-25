@@ -1,0 +1,72 @@
+"""Centralized constants and defaults for YT-DLP-GUI."""
+
+from __future__ import annotations
+
+import os
+
+APP_NAME = "yt-dlp-gui"
+DEFAULT_FILENAME_TEMPLATE = "%(title)s"
+DEFAULT_CONTAINER = "mkv"
+
+CONTAINERS: tuple[str, ...] = ("mkv", "mp4", "webm", "auto")
+BROWSERS: tuple[str, ...] = (
+    "chrome",
+    "edge",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "chromium",
+    "safari",
+)
+QUALITY_PRESETS: tuple[tuple[str, str], ...] = (
+    ("Best Available", "best"),
+    ("1080p", "1080"),
+    ("720p", "720"),
+    ("480p", "480"),
+    ("Audio Only", "audio"),
+)
+
+DEFAULT_CONCURRENT_DOWNLOADS = 3
+MIN_CONCURRENT_DOWNLOADS = 1
+MAX_CONCURRENT_DOWNLOADS = 6
+
+MAX_CONCURRENT_FRAGMENTS = 16
+MAX_ARIA2_CONNECTIONS = 16
+MAX_LOG_LINES = 2000
+MAX_FILENAME_LEN = 160
+
+PROGRESS_PREFIX = "__PROGRESS__|"
+PROGRESS_TEMPLATE = (
+    f"download:{PROGRESS_PREFIX}"
+    "%(progress.downloaded_bytes)s|"
+    "%(progress.total_bytes)s|"
+    "%(progress.total_bytes_estimate)s|"
+    "%(progress.speed)s|"
+    "%(progress._percent_str)s|"
+    "%(progress.status)s|"
+    "%(progress.fragment_index)s|"
+    "%(progress.fragment_count)s"
+)
+
+YTDLP_RELEASE_URL = (
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    if os.name == "nt"
+    else "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+)
+HTTP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+
+SUBPROCESS_TIMEOUT_SECS = 5
+DOWNLOAD_URL_TIMEOUT_SECS = 60
+THUMBNAIL_TIMEOUT_SECS = 10
+
+WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
