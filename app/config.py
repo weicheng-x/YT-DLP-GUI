@@ -104,6 +104,7 @@ class AppConfig:
     cookie_browser: str = "chrome"
     cookie_browser_profile: str = ""
     cookie_file: str = ""
+    mimic_firefox: bool = False
     proxy: str = ""
     force_ipv4: bool = False
     rate_limit: str = ""

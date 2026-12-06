@@ -200,6 +200,10 @@ class DownloadRequest:
     cookie_browser: str = "chrome"
     cookie_browser_profile: str = ""
     cookie_file: str = ""
+    mimic_firefox: bool = False
+    custom_referer: str = ""
+    custom_user_agent: str = ""
+    custom_cookie_header: str = ""
     proxy: str = ""
     force_ipv4: bool = False
     rate_limit: str = ""
@@ -211,6 +215,7 @@ class DownloadRequest:
     keep_external_subtitles: bool = False
     auto_sub_fallback: bool = False
     quality_preset: str = "best"
+    audio_quality_preset: str = "best"
     title_hint: str = ""
     filename_template: str = "%(title)s"
     embed_thumbnail: bool = False
@@ -238,6 +243,7 @@ class ProgressInfo:
     status: str = "Idle"
     fragment_index: int = 0
     fragment_count: int = 0
+    stream_stage: str = ""
 
 
 @dataclass
@@ -253,3 +259,35 @@ class DownloadJob:
     elapsed_secs: int = 0
     error_message: str = ""
     final_output_path: str = ""
+
+
+@dataclass
+class CapturedStream:
+    """Stream URL and session headers intercepted via native Firefox companion extension."""
+
+    stream_url: str
+    page_url: str
+    page_title: str = ""
+    user_agent: str = ""
+    referer: str = ""
+    cookie: str = ""
+    content_type: str = ""
+
+
+@dataclass
+class FirefoxEnvStatus:
+    """Diagnostic status for Firefox cookies + curl_cffi TLS impersonation."""
+
+    impersonate_ready: bool
+    curl_cffi_installed: bool
+    firefox_profile_found: bool
+    firefox_db_locked: bool
+    detail: str
+
+    @property
+    def has_warning(self) -> bool:
+        return (
+            not self.impersonate_ready
+            or self.firefox_db_locked
+            or not self.firefox_profile_found
+        )

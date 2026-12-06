@@ -5,16 +5,18 @@ A sleek, dark-themed desktop GUI wrapper for [yt-dlp](https://github.com/yt-dlp/
 ## Features
 
 - **Main Tab**
-  - Syntax-highlighted URL bar with drag-and-drop URL support, clipboard monitor toggle, and `Analyze` / `Cancel`
+  - Syntax-highlighted URL bar with drag-and-drop URL support, clipboard monitor toggle, `Analyze` / `Cancel`, and `Sniff Stream`
+  - **Native Firefox Stream Sniffer**: launches a native Firefox Private Window with a loopback-only HTTP bridge (`127.0.0.1:47892`) and companion WebExtension ([extension/README.md](extension/README.md)) to capture `.m3u8`, `.mpd`, and `video/mp4` streams + session headers without triggering WebDriver bot checks (auto-closes the tab on capture, 60-second inactivity timeout)
+  - **Mimic Firefox Session**: optional `--cookies-from-browser firefox` + `--impersonate firefox` (`curl_cffi`) + domain `--referer`
   - Stale-metadata protection when changing URLs, editable title synced to output filename, and line-numbered description viewer
   - 16:9 thumbnail preview with duration overlay and optional `Download Thumbnail` checkbox
   - Tabular Video, Audio, and Subtitle stream selectors with individual single-stream download buttons
   - Automatic selection of available manual subtitles when `Embed Subtitles` is enabled
-  - Live download telemetry (`Downloader`, `Downloaded`, `Total`, `Speed`, `Elapsed`, `Status`), HLS fragment progress tracking, and `+ Queue` / `Download` actions
+  - Live download telemetry (`Downloader`, `Downloaded`, `Total`, `Speed`, `Elapsed`, `Status`), HLS fragment progress tracking, `+ Queue` / `Download` actions, and a non-intrusive floating toast notification with a `View Queue` link
 - **Downloads Tab (Multi-Download Queue)**
   - Download multiple videos simultaneously inside a single window with configurable concurrency (`1–6`)
-  - `+ Add URLs (Batch)` dialog for pasting multiple URLs at once with quality preset (`Best`, `1080p`, `720p`, `480p`, `Audio Only`), container, and auto-subtitle embedding
-  - Per-job progress bar, size/speed readout, `Cancel`, `Retry`, `Open Folder`, and `Remove` actions
+  - **Two-Step Batch Download Wizard** (`+ Add URLs (Batch)`): Step 1 pastes & deduplicates URLs with live count; Step 2 configures Video Quality (`Best`, `1080p`, `720p`, `480p`, `Audio Only`), Audio Quality (`Best`, `Medium`, `None`), Subtitles (download, soft-embed, keep external), container, and output folder
+  - Smooth, jitter-free progress bars with multi-stream stage labels (`Video` / `Audio` / `Subtitles`), tabular size/speed readout, and `Cancel`, `Retry`, `Open Folder`, and `Remove` actions
 - **Advance Tab**
   - Browser cookie import (`--cookies-from-browser`) and Netscape `cookies.txt` support
   - Proxy URL (with credential masking in logs), `Force IPv4`, rate limit, concurrent fragments (`-N`), and `aria2c` acceleration

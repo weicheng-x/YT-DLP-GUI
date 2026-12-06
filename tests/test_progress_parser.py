@@ -7,6 +7,7 @@ from app.core.progress_parser import (
     apply_progress_payload,
     detect_destination_path,
     detect_postprocess_status,
+    detect_stream_stage,
 )
 from app.models import ProgressInfo
 
@@ -43,3 +44,14 @@ def test_apply_aria2_line_and_stage_detection() -> None:
     assert detect_postprocess_status("[Merger] Merging formats into \"x.mkv\"") == "Merging..."
     assert detect_destination_path('[Merger] Merging formats into "D:\\out\\video.mkv"') == r"D:\out\video.mkv"
     assert detect_destination_path(r"[download] Destination: D:\out\sub.ja.vtt") == r"D:\out\sub.ja.vtt"
+
+
+def test_detect_stream_stage_and_stage_progress_label() -> None:
+    assert detect_stream_stage(r"D:\out\video.f137.mp4", completed_streams=0) == "Video"
+    assert detect_stream_stage(r"D:\out\video.f140.m4a", completed_streams=1) == "Audio"
+    assert detect_stream_stage(r"D:\out\video.ja.vtt", completed_streams=2) == "Subtitles"
+    assert detect_stream_stage(r"D:\out\video.f251.webm", completed_streams=1) == "Stream 2"
+
+    p = ProgressInfo(stream_stage="Audio")
+    apply_progress_payload("1048576|2097152|NA|524288| 50.0%|downloading|0|0", p)
+    assert p.status == "Downloading Audio (50.0%)"

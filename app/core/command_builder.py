@@ -6,10 +6,11 @@ from pathlib import Path
 
 from app.constants import (
     DEFAULT_FILENAME_TEMPLATE,
+    FIREFOX_IMPERSONATE_TARGET,
     MAX_ARIA2_CONNECTIONS,
     PROGRESS_TEMPLATE,
 )
-from app.core.validation import parse_extra_args
+from app.core.validation import extract_domain_referer, parse_extra_args
 from app.models import DownloadRequest
 
 _PRESET_FORMAT_EXPRESSIONS: dict[str, str] = {
@@ -21,7 +22,23 @@ _PRESET_FORMAT_EXPRESSIONS: dict[str, str] = {
 }
 
 
-def _preset_format_expr(preset: str) -> str:
+def _preset_format_expr(preset: str, audio_preset: str = "best") -> str:
+    if preset == "audio":
+        if audio_preset == "medium":
+            return "bestaudio[abr<=128]/bestaudio/best"
+        return "bestaudio/best"
+
+    height_filter = "" if preset not in ("1080", "720", "480") else f"[height<={preset}]"
+    if audio_preset == "none":
+        return f"bestvideo{height_filter}/bestvideo"
+    if audio_preset == "medium":
+        if height_filter:
+            return (
+                f"bestvideo{height_filter}+bestaudio[abr<=128]/"
+                f"bestvideo{height_filter}+bestaudio/best{height_filter}/best"
+            )
+        return "bestvideo+bestaudio[abr<=128]/bestvideo+bestaudio/best"
+
     return _PRESET_FORMAT_EXPRESSIONS.get(preset, _PRESET_FORMAT_EXPRESSIONS["best"])
 
 
@@ -33,13 +50,34 @@ def _append_network_auth_args(
     cookie_file: str,
     proxy: str,
     force_ipv4: bool = False,
+    url: str = "",
+    mimic_firefox: bool = False,
+    custom_referer: str = "",
+    custom_user_agent: str = "",
+    custom_cookie_header: str = "",
 ) -> None:
-    if cookie_mode == "browser" and cookie_browser:
+    if mimic_firefox:
         profile = cookie_browser_profile.strip()
-        spec = f"{cookie_browser}:{profile}" if profile else cookie_browser
+        spec = f"firefox:{profile}" if (cookie_browser == "firefox" and profile) else "firefox"
         cmd.extend(["--cookies-from-browser", spec])
-    elif cookie_mode == "file" and cookie_file.strip():
-        cmd.extend(["--cookies", cookie_file.strip()])
+        cmd.extend(["--impersonate", FIREFOX_IMPERSONATE_TARGET])
+        referer = custom_referer.strip() or extract_domain_referer(url)
+        if referer:
+            cmd.extend(["--referer", referer])
+    else:
+        if cookie_mode == "browser" and cookie_browser:
+            profile = cookie_browser_profile.strip()
+            spec = f"{cookie_browser}:{profile}" if profile else cookie_browser
+            cmd.extend(["--cookies-from-browser", spec])
+        elif cookie_mode == "file" and cookie_file.strip():
+            cmd.extend(["--cookies", cookie_file.strip()])
+        if custom_referer.strip():
+            cmd.extend(["--referer", custom_referer.strip()])
+
+    if custom_user_agent.strip() and not mimic_firefox:
+        cmd.extend(["--user-agent", custom_user_agent.strip()])
+    if custom_cookie_header.strip():
+        cmd.extend(["--add-headers", f"Cookie:{custom_cookie_header.strip()}"])
 
     if proxy.strip():
         cmd.extend(["--proxy", proxy.strip()])
@@ -57,6 +95,10 @@ def build_analyze_command(
     proxy: str = "",
     force_ipv4: bool = False,
     extra_args: str = "",
+    mimic_firefox: bool = False,
+    custom_referer: str = "",
+    custom_user_agent: str = "",
+    custom_cookie_header: str = "",
 ) -> list[str]:
     """Build the yt-dlp command used to extract video metadata JSON."""
     cmd = [
@@ -74,6 +116,11 @@ def build_analyze_command(
         cookie_file=cookie_file,
         proxy=proxy,
         force_ipv4=force_ipv4,
+        url=url,
+        mimic_firefox=mimic_firefox,
+        custom_referer=custom_referer,
+        custom_user_agent=custom_user_agent,
+        custom_cookie_header=custom_cookie_header,
     )
     cmd.extend(parse_extra_args(extra_args))
     cmd.extend(["--", url])
@@ -118,9 +165,12 @@ def _append_subtitle_args(cmd: list[str], req: DownloadRequest) -> None:
         cmd.extend(["--sub-langs", req.subtitle.lang])
         return
 
-    if req.embed_subtitles and req.auto_sub_fallback:
-        cmd.append("--embed-subs")
-        if req.keep_external_subtitles:
+    if req.auto_sub_fallback:
+        if req.embed_subtitles:
+            cmd.append("--embed-subs")
+            if req.keep_external_subtitles:
+                cmd.append("--write-subs")
+        else:
             cmd.append("--write-subs")
         cmd.extend(["--sub-langs", "all,-live_chat"])
 
@@ -154,7 +204,7 @@ def _append_format_args(
     elif req.audio_format_id:
         fmt_expr = f"{req.audio_format_id}/bestaudio/best"
     else:
-        fmt_expr = _preset_format_expr(req.quality_preset)
+        fmt_expr = _preset_format_expr(req.quality_preset, req.audio_quality_preset)
     cmd.extend(["-f", fmt_expr])
 
     use_container = (
@@ -222,6 +272,11 @@ def build_download_command(
         cookie_file=req.cookie_file,
         proxy=req.proxy,
         force_ipv4=req.force_ipv4,
+        url=req.url,
+        mimic_firefox=req.mimic_firefox,
+        custom_referer=req.custom_referer,
+        custom_user_agent=req.custom_user_agent,
+        custom_cookie_header=req.custom_cookie_header,
     )
     if req.rate_limit.strip():
         cmd.extend(["--limit-rate", req.rate_limit.strip()])

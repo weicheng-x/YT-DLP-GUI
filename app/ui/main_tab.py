@@ -28,13 +28,16 @@ from app.icons import (
     FOLDER_OPEN_SVG,
     MONITOR_SVG,
     QUEUE_SVG,
+    RADAR_SVG,
     SEARCH_SVG,
     STOP_SVG,
     svg_icon,
 )
 from app.models import (
     AudioFormat,
+    CapturedStream,
     DownloadJob,
+    FirefoxEnvStatus,
     ProgressInfo,
     SubtitleFormat,
     VideoFormat,
@@ -52,6 +55,10 @@ class MainTab(QWidget):
 
     analyze_requested = Signal(str)
     cancel_analyze_requested = Signal()
+    sniff_requested = Signal(str)
+    cancel_sniff_requested = Signal()
+    captured_headers_cleared = Signal()
+    mimic_firefox_toggled = Signal(bool)
     download_requested = Signal(str)  # "combined", "video", "audio", "subtitle"
     queue_requested = Signal(str)  # "combined"
     clipboard_monitor_toggled = Signal(bool)
@@ -69,7 +76,11 @@ class MainTab(QWidget):
         self._filename_template = filename_template or "%(title)s"
         self._current_info: VideoInfo | None = None
         self._analyzed_url: str = ""
+        self._captured_url: str = ""
+        self._captured_stream: CapturedStream | None = None
+        self._firefox_status: FirefoxEnvStatus | None = None
         self._is_analyzing = False
+        self._is_sniffing = False
         self._user_edited_path = False
 
         self._build_ui()
@@ -80,6 +91,7 @@ class MainTab(QWidget):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
         root.addLayout(self._build_url_bar())
+        root.addWidget(self._build_capture_banner())
 
         mid_layout = QHBoxLayout()
         mid_layout.setSpacing(10)
@@ -111,14 +123,43 @@ class MainTab(QWidget):
 
         self.analyze_btn = QPushButton(" Analyze")
         self.analyze_btn.setFixedHeight(32)
-        self.analyze_btn.setMinimumWidth(98)
+        self.analyze_btn.setMinimumWidth(94)
         self.analyze_btn.setIcon(svg_icon(SEARCH_SVG, "#E6E6E6", 15))
         self.analyze_btn.setIconSize(QSize(15, 15))
+
+        self.sniff_btn = QPushButton(" Sniff Stream")
+        self.sniff_btn.setProperty("secondary", True)
+        self.sniff_btn.setFixedHeight(32)
+        self.sniff_btn.setIcon(svg_icon(RADAR_SVG, "#E6E6E6", 15))
+        self.sniff_btn.setIconSize(QSize(15, 15))
+        self.sniff_btn.setToolTip(
+            "Open URL in a native Firefox Private Window and listen for .m3u8 / .mpd / .mp4 streams via the companion extension"
+        )
 
         url_row.addWidget(self.url_edit, 1)
         url_row.addWidget(self.monitor_btn)
         url_row.addWidget(self.analyze_btn)
+        url_row.addWidget(self.sniff_btn)
         return url_row
+
+    def _build_capture_banner(self) -> QWidget:
+        banner = QWidget()
+        banner.setVisible(False)
+        row = QHBoxLayout(banner)
+        row.setContentsMargins(2, 0, 2, 0)
+        row.setSpacing(8)
+
+        self.capture_info_lbl = QLabel("")
+        self.capture_info_lbl.setProperty("statusOk", True)
+        self.clear_capture_btn = QPushButton("Clear")
+        self.clear_capture_btn.setProperty("compact", True)
+        self.clear_capture_btn.setProperty("secondary", True)
+        self.clear_capture_btn.setToolTip("Clear captured stream session headers")
+
+        row.addWidget(self.capture_info_lbl, 1)
+        row.addWidget(self.clear_capture_btn)
+        self._capture_banner = banner
+        return banner
 
     def _build_left_column(self) -> QVBoxLayout:
         left_col = QVBoxLayout()
@@ -185,6 +226,19 @@ class MainTab(QWidget):
 
         self.dl_thumb_chk = QCheckBox("Download Thumbnail")
         right_col.addWidget(self.dl_thumb_chk)
+
+        self.mimic_firefox_chk = QCheckBox("Mimic Firefox Session")
+        self.mimic_firefox_chk.setToolTip(
+            "Use --cookies-from-browser firefox, --impersonate firefox (curl_cffi), and domain --referer"
+        )
+        right_col.addWidget(self.mimic_firefox_chk)
+
+        self.firefox_warn_lbl = QLabel("")
+        self.firefox_warn_lbl.setWordWrap(True)
+        self.firefox_warn_lbl.setProperty("statusWarn", True)
+        self.firefox_warn_lbl.setVisible(False)
+        right_col.addWidget(self.firefox_warn_lbl)
+
         right_col.addStretch(1)
 
         stats_grid = QGridLayout()
@@ -270,6 +324,9 @@ class MainTab(QWidget):
         self.url_edit.returnPressed.connect(self._on_analyze_clicked)
         self.url_edit.urlChanged.connect(self._on_url_changed)
         self.analyze_btn.clicked.connect(self._on_analyze_clicked)
+        self.sniff_btn.clicked.connect(self._on_sniff_clicked)
+        self.clear_capture_btn.clicked.connect(self._on_clear_capture_clicked)
+        self.mimic_firefox_chk.toggled.connect(self._on_mimic_firefox_toggled)
         self.monitor_btn.toggled.connect(self._on_monitor_toggled)
 
         self.title_edit.textEdited.connect(self._on_title_edited)
@@ -409,6 +466,73 @@ class MainTab(QWidget):
         self.analyze_btn.style().polish(self.analyze_btn)
         self._refresh_action_states()
 
+    def set_sniffing(self, busy: bool) -> None:
+        self._is_sniffing = busy
+        if busy:
+            self.sniff_btn.setText(" Cancel Sniff")
+            self.sniff_btn.setIcon(svg_icon(STOP_SVG, "#FFFFFF", 14))
+            self.sniff_btn.setProperty("danger", True)
+            self.progress_bar.setRange(0, 0)
+        else:
+            self.sniff_btn.setText(" Sniff Stream")
+            self.sniff_btn.setIcon(svg_icon(RADAR_SVG, "#E6E6E6", 15))
+            self.sniff_btn.setProperty("danger", False)
+            self.progress_bar.setRange(0, 100)
+        self.sniff_btn.style().unpolish(self.sniff_btn)
+        self.sniff_btn.style().polish(self.sniff_btn)
+        self._refresh_action_states()
+
+    def apply_captured_stream(self, stream: CapturedStream) -> None:
+        self._captured_url = stream.stream_url.strip()
+        self.set_captured_stream(stream)
+        self.url_edit.blockSignals(True)
+        self.url_edit.setText(stream.stream_url)
+        self.url_edit.blockSignals(False)
+        if stream.page_title and not self.title_edit.text().strip():
+            self.title_edit.setText(stream.page_title)
+            if not self._user_edited_path:
+                self._sync_output_path_from_title(stream.page_title)
+
+    def set_captured_stream(self, stream: CapturedStream | None) -> None:
+        self._captured_stream = stream
+        if stream is None:
+            self._captured_url = ""
+            self._capture_banner.setVisible(False)
+            self.capture_info_lbl.setText("")
+            return
+        parts = ["Captured Stream"]
+        if stream.referer:
+            parts.append(f"Referer: {stream.referer[:48]}")
+        headers_on = [
+            label
+            for label, val in (("UA", stream.user_agent), ("Cookie", stream.cookie))
+            if val
+        ]
+        if headers_on:
+            parts.append(" + ".join(headers_on) + " attached")
+        self.capture_info_lbl.setText(" · ".join(parts))
+        self._capture_banner.setVisible(True)
+
+    def set_mimic_firefox_state(self, enabled: bool) -> None:
+        self.mimic_firefox_chk.blockSignals(True)
+        self.mimic_firefox_chk.setChecked(enabled)
+        self.mimic_firefox_chk.blockSignals(False)
+        self._refresh_firefox_warning()
+
+    def set_firefox_env_status(self, status: FirefoxEnvStatus) -> None:
+        self._firefox_status = status
+        self._refresh_firefox_warning()
+
+    def _refresh_firefox_warning(self) -> None:
+        show = bool(
+            self.mimic_firefox_chk.isChecked()
+            and self._firefox_status is not None
+            and self._firefox_status.has_warning
+        )
+        if show and self._firefox_status is not None:
+            self.firefox_warn_lbl.setText(self._firefox_status.detail)
+        self.firefox_warn_lbl.setVisible(show)
+
     def update_from_job(self, job: DownloadJob) -> None:
         self.update_progress(job.progress)
         self.set_elapsed(job.elapsed_secs)
@@ -449,7 +573,9 @@ class MainTab(QWidget):
     # --- Internal slots ---
 
     def _refresh_action_states(self) -> None:
-        ready = not self._is_analyzing
+        ready = not self._is_analyzing and not self._is_sniffing
+        self.analyze_btn.setEnabled(not self._is_sniffing)
+        self.sniff_btn.setEnabled(not self._is_analyzing)
         self.download_btn.setEnabled(ready)
         self.queue_btn.setEnabled(ready)
         self.video_dl_btn.setEnabled(ready)
@@ -459,6 +585,25 @@ class MainTab(QWidget):
     def _on_url_changed(self, new_url: str) -> None:
         if self._current_info is not None and new_url != self._analyzed_url:
             self._clear_stale_metadata()
+        if self._captured_stream is not None and new_url != self._captured_url:
+            self.set_captured_stream(None)
+            self.captured_headers_cleared.emit()
+
+    def _on_sniff_clicked(self) -> None:
+        if self._is_sniffing:
+            self.cancel_sniff_requested.emit()
+            return
+        url = self.current_url()
+        if url:
+            self.sniff_requested.emit(url)
+
+    def _on_clear_capture_clicked(self) -> None:
+        self.set_captured_stream(None)
+        self.captured_headers_cleared.emit()
+
+    def _on_mimic_firefox_toggled(self, checked: bool) -> None:
+        self._refresh_firefox_warning()
+        self.mimic_firefox_toggled.emit(checked)
 
     def _clear_stale_metadata(self) -> None:
         self._current_info = None

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -39,6 +42,16 @@ _COL_SIZE_SPEED = 3
 _COL_STATUS = 4
 _COL_ACTIONS = 5
 
+_UI_THROTTLE_SECS = 0.1
+
+
+def _actions_state_key(status: str) -> str:
+    if status == "Done":
+        return "done"
+    if status in ("Error", "Cancelled"):
+        return "retryable"
+    return "active"
+
 
 class DownloadsTab(QWidget):
     """Tab showing multi-download queue table, concurrency limit, and batch actions."""
@@ -56,6 +69,10 @@ class DownloadsTab(QWidget):
     def __init__(self, max_concurrent: int = DEFAULT_CONCURRENT_DOWNLOADS, parent=None) -> None:
         super().__init__(parent)
         self._row_by_job: dict[str, int] = {}
+        self._action_state_by_job: dict[str, str] = {}
+        self._last_paint_by_job: dict[str, float] = {}
+        self._mono_font = QFont("Consolas", 9)
+        self._mono_font.setStyleHint(QFont.StyleHint.Monospace)
         self._build_ui(max_concurrent)
         self._connect_signals()
         self._sync_empty_state()
@@ -121,12 +138,15 @@ class DownloadsTab(QWidget):
 
         hdr = table.horizontalHeader()
         hdr.setSectionResizeMode(_COL_VIDEO, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(_COL_FORMAT, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(_COL_FORMAT, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(_COL_PROGRESS, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(_COL_SIZE_SPEED, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(_COL_STATUS, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(_COL_SIZE_SPEED, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(_COL_STATUS, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(_COL_ACTIONS, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(_COL_FORMAT, 125)
         table.setColumnWidth(_COL_PROGRESS, 125)
+        table.setColumnWidth(_COL_SIZE_SPEED, 215)
+        table.setColumnWidth(_COL_STATUS, 185)
         table.setColumnWidth(_COL_ACTIONS, 110)
         return table
 
@@ -148,7 +168,10 @@ class DownloadsTab(QWidget):
         self._row_by_job[job.job_id] = row
 
         for col in (_COL_VIDEO, _COL_FORMAT, _COL_SIZE_SPEED, _COL_STATUS):
-            self.table.setItem(row, col, QTableWidgetItem())
+            item = QTableWidgetItem()
+            if col == _COL_SIZE_SPEED:
+                item.setFont(self._mono_font)
+            self.table.setItem(row, col, item)
 
         bar = QProgressBar()
         bar.setProperty("tableBar", True)
@@ -167,6 +190,19 @@ class DownloadsTab(QWidget):
         row = self._row_by_job.get(job.job_id)
         if row is None:
             return
+        action_key = _actions_state_key(job.status)
+        prev_action_key = self._action_state_by_job.get(job.job_id)
+        now = time.monotonic()
+        last_paint = self._last_paint_by_job.get(job.job_id, 0.0)
+        p = job.progress
+        if (
+            prev_action_key == action_key
+            and 0.0 < p.percent < 100.0
+            and (now - last_paint) < _UI_THROTTLE_SECS
+        ):
+            return
+        self._last_paint_by_job[job.job_id] = now
+
         title_item = self.table.item(row, _COL_VIDEO)
         fmt_item = self.table.item(row, _COL_FORMAT)
         size_item = self.table.item(row, _COL_SIZE_SPEED)
@@ -178,7 +214,6 @@ class DownloadsTab(QWidget):
         title_item.setToolTip(f"{job.title}\n{job.request.url}\n-> {job.final_output_path}")
         fmt_item.setText(job.format_summary)
 
-        p = job.progress
         size_txt = format_bytes(p.downloaded_bytes)
         if p.total_bytes > 0:
             size_txt += f" / {format_bytes(p.total_bytes)}"
@@ -198,10 +233,14 @@ class DownloadsTab(QWidget):
             if bar:
                 bar.setValue(round(p.percent))
 
-        self.table.setCellWidget(row, _COL_ACTIONS, self._build_actions_widget(job))
+        if prev_action_key != action_key:
+            self._action_state_by_job[job.job_id] = action_key
+            self.table.setCellWidget(row, _COL_ACTIONS, self._build_actions_widget(job))
 
     def remove_job(self, job_id: str) -> None:
         row = self._row_by_job.pop(job_id, None)
+        self._action_state_by_job.pop(job_id, None)
+        self._last_paint_by_job.pop(job_id, None)
         if row is None:
             return
         self.table.removeRow(row)

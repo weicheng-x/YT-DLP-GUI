@@ -139,23 +139,47 @@ def parse_extra_args(raw: str) -> list[str]:
     return [t for t in normalized if t]
 
 
+def extract_domain_referer(url: str) -> str:
+    """Extract scheme://host/ origin from an HTTP(S) URL for use as Referer."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}/"
+
+
 def redact_command_for_log(cmd: list[str]) -> str:
-    """Format a CLI command for logging while masking embedded proxy passwords."""
+    """Format a CLI command for logging while masking proxy passwords and cookies."""
     masked: list[str] = []
-    redact_next = False
+    redact_kind: str | None = None
     for arg in cmd:
-        if redact_next:
+        if redact_kind == "proxy":
             masked.append(_mask_url_password(arg))
-            redact_next = False
+            redact_kind = None
+            continue
+        if redact_kind == "header":
+            masked.append(_mask_cookie_header(arg))
+            redact_kind = None
             continue
         if arg == "--proxy":
-            redact_next = True
+            redact_kind = "proxy"
             masked.append(arg)
         elif arg.startswith("--proxy="):
             masked.append(f"--proxy={_mask_url_password(arg.split('=', 1)[1])}")
+        elif arg in ("--add-headers", "--add-header"):
+            redact_kind = "header"
+            masked.append(arg)
+        elif arg.startswith(("--add-headers=", "--add-header=")):
+            flag, val = arg.split("=", 1)
+            masked.append(f"{flag}={_mask_cookie_header(val)}")
         else:
             masked.append(arg)
     return " ".join(masked)
+
+
+def _mask_cookie_header(header: str) -> str:
+    if header.lower().startswith("cookie:"):
+        return "Cookie:***"
+    return header
 
 
 def _mask_url_password(url: str) -> str:

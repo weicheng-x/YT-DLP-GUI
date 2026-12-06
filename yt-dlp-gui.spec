@@ -5,6 +5,7 @@ from pathlib import Path
 ROOT = Path(SPECPATH)
 
 EXCLUDED_MODULES = [
+    "playwright",
     "tkinter",
     "unittest",
     "pydoc",

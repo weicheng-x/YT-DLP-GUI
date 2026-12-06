@@ -26,9 +26,11 @@ from app.core.progress_parser import (
     apply_progress_payload,
     detect_destination_path,
     detect_postprocess_status,
+    detect_stream_stage,
 )
 from app.core.validation import redact_command_for_log
 from app.models import ProgressInfo
+from app.services.firefox_env import probe_firefox_env
 from app.services.process_utils import (
     creation_flags,
     kill_process_tree,
@@ -52,6 +54,8 @@ class AnalyzeWorker(QThread):
         self.url = url
         self._proc: subprocess.Popen[str] | None = None
         self._cancelled = False
+        self._completed_streams = 0
+        self._stream_finished = False
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -123,6 +127,8 @@ class DownloadWorker(QThread):
         self.downloader_name = downloader_name
         self._proc: subprocess.Popen[str] | None = None
         self._cancelled = False
+        self._completed_streams = 0
+        self._stream_finished = False
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -131,6 +137,8 @@ class DownloadWorker(QThread):
     def _consume_line(self, line: str, progress: ProgressInfo) -> str | None:
         if line.startswith(PROGRESS_PREFIX):
             apply_progress_payload(line[len(PROGRESS_PREFIX):], progress)
+            if progress.status == "Finalizing...":
+                self._stream_finished = True
             self.progress_updated.emit(self.job_id, replace(progress))
             return None
 
@@ -138,6 +146,14 @@ class DownloadWorker(QThread):
         dest = detect_destination_path(line)
         if dest:
             self.destination_detected.emit(self.job_id, dest)
+            if "[download]" in line:
+                if self._stream_finished:
+                    self._completed_streams += 1
+                    self._stream_finished = False
+                    progress.downloaded_bytes = 0.0
+                    progress.total_bytes = 0.0
+                    progress.percent = 0.0
+                progress.stream_stage = detect_stream_stage(dest, self._completed_streams)
 
         stage_status = detect_postprocess_status(line)
         if stage_status:
@@ -169,6 +185,8 @@ class DownloadWorker(QThread):
             self.finished_download.emit(self.job_id, False, msg)
 
     def run(self) -> None:
+        self._completed_streams = 0
+        self._stream_finished = False
         self.log_line.emit(f"[{self.job_id}] $ {redact_command_for_log(self.cmd)}")
         progress = ProgressInfo(downloader=self.downloader_name, status="Starting...")
         self.progress_updated.emit(self.job_id, replace(progress))
@@ -321,3 +339,16 @@ class ToolProbeWorker(QThread):
             "aria2c": (self.aria2c, ""),
         }
         self.probed.emit(results)
+
+
+class FirefoxProbeWorker(QThread):
+    """Probes curl_cffi impersonation support and Firefox cookie DB lock state."""
+
+    probed = Signal(object)  # FirefoxEnvStatus
+
+    def __init__(self, ytdlp_exe: str, parent=None) -> None:
+        super().__init__(parent)
+        self.ytdlp_exe = ytdlp_exe
+
+    def run(self) -> None:
+        self.probed.emit(probe_firefox_env(self.ytdlp_exe))

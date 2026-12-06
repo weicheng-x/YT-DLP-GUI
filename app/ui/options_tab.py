@@ -253,6 +253,10 @@ class OptionsTab(QWidget):
         self._probe_worker.probed.connect(self._on_tools_probed)
         self._probe_worker.start()
 
+    def wait_for_probes(self, timeout_ms: int = 2000) -> None:
+        if self._probe_worker and self._probe_worker.isRunning():
+            self._probe_worker.wait(timeout_ms)
+
     def _on_tools_probed(self, results: dict[str, tuple[str, str]]) -> None:
         self._probe_worker = None
         ytdlp_path, ytdlp_ver = results.get("ytdlp", ("", ""))

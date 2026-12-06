@@ -1,0 +1,26 @@
+{
+  "manifest_version": 2,
+  "name": "YT-DLP-GUI Stream Sniffer",
+  "version": "1.1.0",
+  "description": "Companion extension for YT-DLP-GUI: detects .m3u8, .mpd, and video/mp4 streams and forwards them to the local YT-DLP-GUI listener.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "yt-dlp-gui-sniffer@weicheng-x.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "incognito": "spanning",
+  "permissions": [
+    "webRequest",
+    "tabs",
+    "<all_urls>",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "browser_action": {
+    "default_title": "YT-DLP-GUI Stream Sniffer",
+    "default_popup": "popup.html"
+  }
+}

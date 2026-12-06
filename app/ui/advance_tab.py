@@ -27,6 +27,7 @@ from app.constants import (
     MAX_ARIA2_CONNECTIONS,
     MAX_CONCURRENT_FRAGMENTS,
 )
+from app.models import FirefoxEnvStatus
 
 
 class AdvanceTab(QWidget):
@@ -34,6 +35,8 @@ class AdvanceTab(QWidget):
 
     container_changed = Signal(str)
     settings_changed = Signal()
+    mimic_firefox_toggled = Signal(bool)
+    recheck_firefox_requested = Signal()
 
     def __init__(self, config: AppConfig, parent=None) -> None:
         super().__init__(parent)
@@ -97,6 +100,22 @@ class AdvanceTab(QWidget):
         self._file_row_widget = QWidget()
         self._file_row_widget.setLayout(file_row)
         cookie_form.addRow("Cookies File:", self._file_row_widget)
+
+        self.mimic_firefox_chk = QCheckBox(
+            "Mimic Firefox Session (--cookies-from-browser firefox --impersonate firefox --referer)"
+        )
+        cookie_form.addRow("", self.mimic_firefox_chk)
+
+        ff_status_row = QHBoxLayout()
+        ff_status_row.setContentsMargins(0, 0, 0, 0)
+        self.firefox_status_lbl = QLabel("Checking Firefox & curl_cffi status...")
+        self.firefox_status_lbl.setProperty("muted", True)
+        self.firefox_status_lbl.setWordWrap(True)
+        self.recheck_firefox_btn = QPushButton("Recheck")
+        self.recheck_firefox_btn.setProperty("compact", True)
+        ff_status_row.addWidget(self.firefox_status_lbl, 1)
+        ff_status_row.addWidget(self.recheck_firefox_btn)
+        cookie_form.addRow("Firefox Status:", ff_status_row)
         return cookie_grp
 
     def _build_network_group(self) -> QGroupBox:
@@ -217,6 +236,8 @@ class AdvanceTab(QWidget):
     def _connect_signals(self) -> None:
         self.cookie_mode_combo.currentIndexChanged.connect(self._update_cookie_controls)
         self.cookie_browse_btn.clicked.connect(self._browse_cookie_file)
+        self.mimic_firefox_chk.toggled.connect(self._on_mimic_firefox_toggled)
+        self.recheck_firefox_btn.clicked.connect(self.recheck_firefox_requested.emit)
         self.clip_enabled_chk.toggled.connect(self._update_clip_controls)
         self.use_aria2c_chk.toggled.connect(self.aria2c_conn_spin.setEnabled)
         self.container_combo.currentTextChanged.connect(self.container_changed.emit)
@@ -261,6 +282,7 @@ class AdvanceTab(QWidget):
         self.cookie_browser_combo.setCurrentIndex(max(0, b_idx))
         self.cookie_profile_edit.setText(cfg.cookie_browser_profile)
         self.cookie_file_edit.setText(cfg.cookie_file)
+        self.mimic_firefox_chk.setChecked(cfg.mimic_firefox)
 
         self.proxy_edit.setText(cfg.proxy)
         self.force_ipv4_chk.setChecked(cfg.force_ipv4)
@@ -291,6 +313,7 @@ class AdvanceTab(QWidget):
         cfg.cookie_browser = self.cookie_browser_combo.currentText()
         cfg.cookie_browser_profile = self.cookie_profile_edit.text().strip()
         cfg.cookie_file = self.cookie_file_edit.text().strip()
+        cfg.mimic_firefox = self.mimic_firefox_chk.isChecked()
         cfg.proxy = self.proxy_edit.text().strip()
         cfg.force_ipv4 = self.force_ipv4_chk.isChecked()
         cfg.rate_limit = self.rate_limit_edit.text().strip()
@@ -315,10 +338,33 @@ class AdvanceTab(QWidget):
             self.container_combo.setCurrentIndex(idx)
             self.container_combo.blockSignals(False)
 
+    def set_mimic_firefox_state(self, enabled: bool) -> None:
+        self.mimic_firefox_chk.blockSignals(True)
+        self.mimic_firefox_chk.setChecked(enabled)
+        self.mimic_firefox_chk.blockSignals(False)
+        self._update_cookie_controls()
+
+    def set_firefox_env_status(self, status: FirefoxEnvStatus) -> None:
+        self.firefox_status_lbl.setText(status.detail)
+        self.firefox_status_lbl.setProperty("statusOk", not status.has_warning)
+        self.firefox_status_lbl.setProperty(
+            "statusWarn", status.impersonate_ready and status.has_warning
+        )
+        self.firefox_status_lbl.setProperty("statusErr", not status.impersonate_ready)
+        self.firefox_status_lbl.style().unpolish(self.firefox_status_lbl)
+        self.firefox_status_lbl.style().polish(self.firefox_status_lbl)
+
+    def _on_mimic_firefox_toggled(self, checked: bool) -> None:
+        self._update_cookie_controls()
+        self.mimic_firefox_toggled.emit(checked)
+        self.settings_changed.emit()
+
     def _update_cookie_controls(self) -> None:
+        mimic = self.mimic_firefox_chk.isChecked()
         mode = self.cookie_mode_combo.currentData()
-        self._browser_row_widget.setEnabled(mode == "browser")
-        self._file_row_widget.setEnabled(mode == "file")
+        self.cookie_mode_combo.setEnabled(not mimic)
+        self._browser_row_widget.setEnabled((not mimic) and mode == "browser")
+        self._file_row_widget.setEnabled((not mimic) and mode == "file")
 
     def _update_clip_controls(self, enabled: bool) -> None:
         self.clip_start_edit.setEnabled(enabled)

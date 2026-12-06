@@ -27,14 +27,27 @@ from app.core.validation import (
     validate_url,
 )
 from app.icons import app_icon
-from app.models import DownloadJob, DownloadRequest, VideoInfo
+from app.models import (
+    CapturedStream,
+    DownloadJob,
+    DownloadRequest,
+    FirefoxEnvStatus,
+    VideoInfo,
+)
 from app.services.download_manager import DownloadManager
-from app.services.workers import AnalyzeWorker, ThumbnailLoader, UpdateWorker
+from app.services.stream_sniffer import NativeFirefoxSniffWorker
+from app.services.workers import (
+    AnalyzeWorker,
+    FirefoxProbeWorker,
+    ThumbnailLoader,
+    UpdateWorker,
+)
 from app.ui.advance_tab import AdvanceTab
 from app.ui.batch_dialog import BatchAddDialog
 from app.ui.downloads_tab import DownloadsTab
 from app.ui.main_tab import MainTab
 from app.ui.options_tab import OptionsTab
+from app.widgets.toast import ToastBanner
 
 
 class MainWindow(QMainWindow):
@@ -45,10 +58,13 @@ class MainWindow(QMainWindow):
         self.config = AppConfig.load()
         self.download_manager = DownloadManager(self.config.max_concurrent_downloads, self)
         self._analyze_worker: AnalyzeWorker | None = None
+        self._capture_worker: NativeFirefoxSniffWorker | None = None
+        self._firefox_probe: FirefoxProbeWorker | None = None
         self._thumb_worker: ThumbnailLoader | None = None
         self._update_worker: UpdateWorker | None = None
         self._analyze_seq = 0
         self._tracked_job_id: str | None = None
+        self._captured_stream: CapturedStream | None = None
         self._last_clipboard_text = ""
 
         self.setWindowTitle("yt-dlp-gui")
@@ -80,6 +96,9 @@ class MainWindow(QMainWindow):
 
         self.tabs.setCornerWidget(self._build_quick_menu(), Qt.Corner.TopRightCorner)
         self.setCentralWidget(self.tabs)
+
+        self._toast = ToastBanner(self)
+        self._toast.action_clicked.connect(lambda: self.tabs.setCurrentWidget(self.downloads_tab))
 
     def _build_quick_menu(self) -> QToolButton:
         quick_btn = QToolButton()
@@ -119,6 +138,10 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.main_tab.analyze_requested.connect(self._start_analyze)
         self.main_tab.cancel_analyze_requested.connect(self._cancel_analyze)
+        self.main_tab.sniff_requested.connect(self._start_browser_capture)
+        self.main_tab.cancel_sniff_requested.connect(self._cancel_browser_capture)
+        self.main_tab.captured_headers_cleared.connect(self._clear_captured_stream)
+        self.main_tab.mimic_firefox_toggled.connect(self._on_mimic_from_main)
         self.main_tab.download_requested.connect(lambda mode: self._enqueue_from_main(mode, switch_focus=False, track_main=True))
         self.main_tab.queue_requested.connect(lambda mode: self._enqueue_from_main(mode, switch_focus=False, track_main=False))
         self.main_tab.clipboard_monitor_toggled.connect(self._on_monitor_from_main)
@@ -141,8 +164,11 @@ class MainWindow(QMainWindow):
 
         self.advance_tab.container_changed.connect(self._on_container_changed_from_advance)
         self.advance_tab.settings_changed.connect(self._persist_settings)
+        self.advance_tab.mimic_firefox_toggled.connect(self._on_mimic_from_advance)
+        self.advance_tab.recheck_firefox_requested.connect(self._refresh_firefox_status)
 
         self.options_tab.settings_changed.connect(self._on_options_changed)
+        self.options_tab.detect_btn.clicked.connect(self._refresh_firefox_status)
         self.options_tab.update_ytdlp_requested.connect(self._start_update_ytdlp)
         self.options_tab.always_on_top_toggled.connect(self._set_always_on_top)
         self.options_tab.clipboard_monitor_toggled.connect(self._on_monitor_from_options)
@@ -152,6 +178,7 @@ class MainWindow(QMainWindow):
 
     def _apply_initial_state(self) -> None:
         self.main_tab.set_clipboard_monitor_state(self.config.monitor_clipboard)
+        self.main_tab.set_mimic_firefox_state(self.config.mimic_firefox)
         if self.config.always_on_top:
             self._set_always_on_top(True)
         self._last_clipboard_text = (QApplication.clipboard().text() or "").strip()
@@ -161,6 +188,7 @@ class MainWindow(QMainWindow):
             self.options_tab.append_log(
                 "Warning: yt-dlp executable not detected. Configure its path in the Options tab."
             )
+        self._refresh_firefox_status()
 
     # --- Settings sync ---
 
@@ -189,6 +217,28 @@ class MainWindow(QMainWindow):
     def _on_monitor_from_options(self, enabled: bool) -> None:
         self.main_tab.set_clipboard_monitor_state(enabled)
         self._persist_settings()
+
+    def _on_mimic_from_main(self, enabled: bool) -> None:
+        self.advance_tab.set_mimic_firefox_state(enabled)
+        self._persist_settings()
+        self._refresh_firefox_status()
+
+    def _on_mimic_from_advance(self, enabled: bool) -> None:
+        self.main_tab.set_mimic_firefox_state(enabled)
+        self._persist_settings()
+        self._refresh_firefox_status()
+
+    def _refresh_firefox_status(self) -> None:
+        if self._firefox_probe and self._firefox_probe.isRunning():
+            return
+        self._firefox_probe = FirefoxProbeWorker(self.config.resolved_ytdlp(), self)
+        self._firefox_probe.probed.connect(self._on_firefox_probed)
+        self._firefox_probe.start()
+
+    def _on_firefox_probed(self, status: FirefoxEnvStatus) -> None:
+        self._firefox_probe = None
+        self.main_tab.set_firefox_env_status(status)
+        self.advance_tab.set_firefox_env_status(status)
 
     def _on_container_changed_from_advance(self, container: str) -> None:
         self.options_tab.set_default_container(container)
@@ -257,6 +307,8 @@ class MainWindow(QMainWindow):
         self.main_tab.set_analyzing(True)
         self.main_tab.clear_thumbnail()
 
+        captured = self._captured_stream
+        use_captured = captured is not None and captured.stream_url.strip() == url
         cmd = build_analyze_command(
             ytdlp_exe=ytdlp_exe,
             url=url,
@@ -267,6 +319,10 @@ class MainWindow(QMainWindow):
             proxy=self.config.proxy,
             force_ipv4=self.config.force_ipv4,
             extra_args=self.config.extra_args,
+            mimic_firefox=self.config.mimic_firefox,
+            custom_referer=captured.referer if (use_captured and captured) else "",
+            custom_user_agent=captured.user_agent if (use_captured and captured) else "",
+            custom_cookie_header=captured.cookie if (use_captured and captured) else "",
         )
         self._analyze_worker = AnalyzeWorker(cmd, url, self)
         self._analyze_worker.log_line.connect(self.options_tab.append_log)
@@ -302,6 +358,68 @@ class MainWindow(QMainWindow):
         else:
             self.main_tab.set_status_text("Error")
             QMessageBox.critical(self, "Analyze Failed", error_msg)
+
+    # --- Stream Sniffer (Native Firefox Private Window + Companion Extension) ---
+
+    def _start_browser_capture(self, raw_url: str) -> None:
+        self._persist_settings()
+        try:
+            url = validate_url(raw_url)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Input", str(exc))
+            return
+
+        self._cancel_browser_capture()
+        self.main_tab.set_sniffing(True)
+        self.main_tab.set_status_text("Opening Firefox Private Window...")
+
+        self._capture_worker = NativeFirefoxSniffWorker(url=url, parent=self)
+        self._capture_worker.status_changed.connect(self.main_tab.set_status_text)
+        self._capture_worker.log_line.connect(self.options_tab.append_log)
+        self._capture_worker.stream_captured.connect(self._on_stream_captured)
+        self._capture_worker.timed_out.connect(self._on_capture_timed_out)
+        self._capture_worker.failed.connect(self._on_capture_failed)
+        self._capture_worker.cancelled.connect(self._on_capture_cancelled)
+        self._capture_worker.start()
+
+    def _cancel_browser_capture(self) -> None:
+        if self._capture_worker and self._capture_worker.isRunning():
+            self._capture_worker.cancel()
+
+    def _clear_captured_stream(self) -> None:
+        self._captured_stream = None
+
+    def _on_stream_captured(self, stream: CapturedStream) -> None:
+        self._capture_worker = None
+        self._captured_stream = stream
+        self.main_tab.set_sniffing(False)
+        self.main_tab.apply_captured_stream(stream)
+        self.main_tab.set_status_text("Stream captured")
+        self._start_analyze(stream.stream_url)
+
+    def _on_capture_timed_out(self, timeout_secs: int) -> None:
+        self._capture_worker = None
+        self.main_tab.set_sniffing(False)
+        self.main_tab.set_status_text("Timed out")
+        QMessageBox.information(
+            self,
+            "Stream Sniffing Timed Out",
+            f"No video stream activity was detected within {timeout_secs} seconds, "
+            "so the local listener has stopped.\n\n"
+            "Make sure the YT-DLP-GUI Stream Sniffer Firefox extension is loaded and "
+            "enabled for Private Windows (about:addons -> Run in Private Windows: Allow).",
+        )
+
+    def _on_capture_failed(self, error_msg: str) -> None:
+        self._capture_worker = None
+        self.main_tab.set_sniffing(False)
+        self.main_tab.set_status_text("Error")
+        QMessageBox.critical(self, "Stream Sniffing Failed", error_msg)
+
+    def _on_capture_cancelled(self) -> None:
+        self._capture_worker = None
+        self.main_tab.set_sniffing(False)
+        self.main_tab.set_status_text("Cancelled")
 
     # --- Download & Queue flow ---
 
@@ -350,6 +468,8 @@ class MainWindow(QMainWindow):
             if embed_subtitles_override is None
             else embed_subtitles_override
         )
+        captured = self._captured_stream
+        use_captured = captured is not None and captured.stream_url.strip() == url.strip()
         return DownloadRequest(
             url=url,
             output_path=out_path,
@@ -362,6 +482,10 @@ class MainWindow(QMainWindow):
             cookie_browser=self.config.cookie_browser,
             cookie_browser_profile=self.config.cookie_browser_profile,
             cookie_file=self.config.cookie_file,
+            mimic_firefox=self.config.mimic_firefox,
+            custom_referer=captured.referer if (use_captured and captured) else "",
+            custom_user_agent=captured.user_agent if (use_captured and captured) else "",
+            custom_cookie_header=captured.cookie if (use_captured and captured) else "",
             proxy=self.config.proxy,
             force_ipv4=self.config.force_ipv4,
             rate_limit=self.config.rate_limit,
@@ -435,7 +559,7 @@ class MainWindow(QMainWindow):
             url=url,
             out_path=out_path,
             mode=mode,
-            auto_sub_fallback=(mode == "combined" and not is_analyzed),
+            auto_sub_fallback=(mode == "combined" and not is_analyzed and self.config.embed_subtitles),
         )
         title = self.main_tab.title_edit.text().strip() or url
         fmt_summary = self._describe_main_format(mode)
@@ -450,10 +574,15 @@ class MainWindow(QMainWindow):
         if track_main:
             self._tracked_job_id = job.job_id
             self.main_tab.update_from_job(job)
+            toast_msg = "Download started — you can paste another URL now."
         else:
             self.main_tab.set_status_text("Added to Downloads")
+            toast_msg = "Added to queue — you can paste another URL now."
         if switch_focus:
             self.tabs.setCurrentWidget(self.downloads_tab)
+        else:
+            self.main_tab.url_edit.selectAll()
+            self._toast.show_toast(toast_msg, action_text="View Queue", duration_ms=4000)
 
     def _describe_main_format(self, mode: str) -> str:
         if mode == "subtitle":
@@ -481,6 +610,7 @@ class MainWindow(QMainWindow):
             default_output_dir=self.config.resolved_output_dir(),
             default_container=self.config.default_container,
             default_embed_subs=self.config.embed_subtitles,
+            default_keep_ext_subs=self.config.keep_external_subtitles,
             parent=self,
         )
         if dlg.exec() != BatchAddDialog.DialogCode.Accepted:
@@ -496,8 +626,11 @@ class MainWindow(QMainWindow):
         ffmpeg_exe = self.config.resolved_ffmpeg()
         aria2c_exe = self.config.resolved_aria2c()
         preset = dlg.quality_preset()
+        audio_preset = dlg.audio_quality_preset()
         container = dlg.container()
+        dl_subs = dlg.download_subtitles()
         embed_subs = dlg.embed_subtitles()
+        keep_ext_subs = dlg.keep_external_subtitles()
 
         for url in dlg.selected_urls():
             req = DownloadRequest(
@@ -508,6 +641,7 @@ class MainWindow(QMainWindow):
                 cookie_browser=self.config.cookie_browser,
                 cookie_browser_profile=self.config.cookie_browser_profile,
                 cookie_file=self.config.cookie_file,
+                mimic_firefox=self.config.mimic_firefox,
                 proxy=self.config.proxy,
                 force_ipv4=self.config.force_ipv4,
                 rate_limit=self.config.rate_limit,
@@ -516,9 +650,10 @@ class MainWindow(QMainWindow):
                 concurrent_fragments=self.config.concurrent_fragments,
                 container_format=container,
                 embed_subtitles=embed_subs,
-                keep_external_subtitles=self.config.keep_external_subtitles,
-                auto_sub_fallback=embed_subs,
+                keep_external_subtitles=keep_ext_subs,
+                auto_sub_fallback=dl_subs,
                 quality_preset=preset,
+                audio_quality_preset=audio_preset,
                 filename_template=self.config.filename_template,
                 embed_thumbnail=self.config.embed_thumbnail,
                 embed_metadata=self.config.embed_metadata,
@@ -528,7 +663,7 @@ class MainWindow(QMainWindow):
                 sponsorblock_remove=self.config.sponsorblock_remove,
                 extra_args=self.config.extra_args,
             )
-            fmt_label = f"{preset} ({container})" if preset != "audio" else "Audio Only"
+            fmt_label = self._describe_batch_format(preset, audio_preset, container)
             self.download_manager.enqueue(
                 req,
                 title=url,
@@ -537,6 +672,17 @@ class MainWindow(QMainWindow):
                 ffmpeg_exe=ffmpeg_exe,
                 aria2c_exe=aria2c_exe,
             )
+
+    @staticmethod
+    def _describe_batch_format(preset: str, audio_preset: str, container: str) -> str:
+        if preset == "audio":
+            return "Audio (Med)" if audio_preset == "medium" else "Audio Only"
+        suffix = ""
+        if audio_preset == "none":
+            suffix = " / No Audio"
+        elif audio_preset == "medium":
+            suffix = " / Med Audio"
+        return f"{preset}{suffix} ({container})"
 
     def _on_job_updated(self, job: DownloadJob) -> None:
         self.downloads_tab.update_job(job)
@@ -597,6 +743,7 @@ class MainWindow(QMainWindow):
         self._update_worker = None
         self.options_tab.set_updating_ytdlp(False, summary)
         self.options_tab.refresh_detected_tools()
+        self._refresh_firefox_status()
 
     # --- Quick menu & close ---
 
@@ -614,6 +761,11 @@ class MainWindow(QMainWindow):
             "Supports concurrent multi-video downloads, format selection, thumbnail previews, "
             "automatic subtitle embedding, cookies, proxies, aria2c acceleration, and clipping.",
         )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_toast"):
+            self._toast.reposition()
 
     def closeEvent(self, event) -> None:
         if self.download_manager.has_active_jobs():
@@ -636,5 +788,15 @@ class MainWindow(QMainWindow):
         if self._analyze_worker and self._analyze_worker.isRunning():
             self._analyze_worker.cancel()
             self._analyze_worker.wait(2000)
+        if self._capture_worker and self._capture_worker.isRunning():
+            self._capture_worker.cancel()
+            self._capture_worker.wait(3000)
+        if self._firefox_probe and self._firefox_probe.isRunning():
+            self._firefox_probe.wait(2000)
+        if self._thumb_worker and self._thumb_worker.isRunning():
+            self._thumb_worker.wait(1000)
+        if self._update_worker and self._update_worker.isRunning():
+            self._update_worker.wait(2000)
+        self.options_tab.wait_for_probes(2000)
         self.download_manager.shutdown()
         super().closeEvent(event)

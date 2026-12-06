@@ -86,3 +86,44 @@ def test_subtitle_only_mode() -> None:
     assert "--skip-download" in cmd
     assert "--write-auto-subs" in cmd
     assert "en" in cmd
+
+
+def test_batch_audio_quality_presets_and_subtitle_modes(tmp_path: Path) -> None:
+    req_med = DownloadRequest(
+        url="https://example.com/v1",
+        output_path=str(tmp_path),
+        quality_preset="1080",
+        audio_quality_preset="medium",
+        auto_sub_fallback=True,
+        embed_subtitles=False,
+    )
+    cmd_med = build_download_command("yt-dlp", req_med)
+    assert (
+        cmd_med[cmd_med.index("-f") + 1]
+        == "bestvideo[height<=1080]+bestaudio[abr<=128]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+    )
+    assert "--write-subs" in cmd_med
+    assert "--embed-subs" not in cmd_med
+    assert "all,-live_chat" in cmd_med
+
+    req_video_only = DownloadRequest(
+        url="https://example.com/v2",
+        output_path=str(tmp_path),
+        quality_preset="720",
+        audio_quality_preset="none",
+        auto_sub_fallback=False,
+        embed_subtitles=False,
+    )
+    cmd_vo = build_download_command("yt-dlp", req_video_only)
+    assert cmd_vo[cmd_vo.index("-f") + 1] == "bestvideo[height<=720]/bestvideo"
+    assert "--write-subs" not in cmd_vo
+    assert "--embed-subs" not in cmd_vo
+
+    req_audio_med = DownloadRequest(
+        url="https://example.com/v3",
+        output_path=str(tmp_path),
+        quality_preset="audio",
+        audio_quality_preset="medium",
+    )
+    cmd_am = build_download_command("yt-dlp", req_audio_med)
+    assert cmd_am[cmd_am.index("-f") + 1] == "bestaudio[abr<=128]/bestaudio/best"

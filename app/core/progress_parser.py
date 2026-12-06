@@ -25,6 +25,25 @@ UNIT_MULTIPLIERS: dict[str, int] = {
 _MERGER_DEST_RE = re.compile(r'\[Merger\]\s+Merging formats into\s+"(.+)"')
 _DOWNLOAD_DEST_RE = re.compile(r"\[download\]\s+Destination:\s+(.+)")
 
+_SUBTITLE_EXTS: frozenset[str] = frozenset(
+    {".vtt", ".srt", ".ass", ".ttml", ".lrc", ".srv1", ".srv2", ".srv3"}
+)
+_AUDIO_EXTS: frozenset[str] = frozenset(
+    {".m4a", ".mp3", ".opus", ".ogg", ".flac", ".aac", ".wav", ".weba"}
+)
+
+
+def detect_stream_stage(dest_path: str, completed_streams: int = 0) -> str:
+    """Infer a concise stream stage label (Video/Audio/Subtitles) from a destination path."""
+    cleaned = (dest_path or "").strip().lower()
+    if any(cleaned.endswith(ext) for ext in _SUBTITLE_EXTS):
+        return "Subtitles"
+    if any(cleaned.endswith(ext) for ext in _AUDIO_EXTS) or "audio" in cleaned:
+        return "Audio"
+    if completed_streams == 0:
+        return "Video"
+    return f"Stream {completed_streams + 1}"
+
 
 def _to_float(val: str) -> float | None:
     cleaned = val.strip()
@@ -80,10 +99,11 @@ def apply_progress_payload(payload: str, progress: ProgressInfo) -> None:
         progress.status = "Finalizing..."
         progress.percent = 100.0
     elif status == "downloading":
+        prefix = f"Downloading {progress.stream_stage}" if progress.stream_stage else "Downloading"
         if frag_cnt > 0 and frag_idx > 0 and progress.total_bytes <= 0:
-            progress.status = f"Downloading (frag {frag_idx}/{frag_cnt}, {progress.percent:.1f}%)"
+            progress.status = f"{prefix} (frag {frag_idx}/{frag_cnt}, {progress.percent:.1f}%)"
         else:
-            progress.status = f"Downloading ({progress.percent:.1f}%)"
+            progress.status = f"{prefix} ({progress.percent:.1f}%)"
 
 
 def apply_aria2_line(line: str, progress: ProgressInfo) -> bool:
