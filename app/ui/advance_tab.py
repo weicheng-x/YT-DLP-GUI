@@ -24,6 +24,8 @@ from app.config import AppConfig
 from app.constants import (
     BROWSERS,
     CONTAINERS,
+    DEFAULT_CONCURRENT_FRAGMENTS,
+    DEFAULT_SUBTITLE_LANGS,
     MAX_ARIA2_CONNECTIONS,
     MAX_CONCURRENT_FRAGMENTS,
 )
@@ -136,7 +138,7 @@ class AdvanceTab(QWidget):
         self.rate_limit_edit.setPlaceholderText("e.g. 5M, 500K (blank = unlimited)")
         self.concurrent_spin = QSpinBox()
         self.concurrent_spin.setRange(1, MAX_CONCURRENT_FRAGMENTS)
-        self.concurrent_spin.setValue(4)
+        self.concurrent_spin.setValue(DEFAULT_CONCURRENT_FRAGMENTS)
         self.concurrent_spin.setFixedWidth(70)
         speed_row.addWidget(self.rate_limit_edit, 1)
         speed_row.addWidget(QLabel("Concurrent Fragments:"))
@@ -171,16 +173,25 @@ class AdvanceTab(QWidget):
         container_row.addStretch(1)
         pp_layout.addLayout(container_row)
 
+        self.fast_postprocess_chk = QCheckBox(
+            "Fast Post-Processing (skip extra metadata/chapters/SponsorBlock/thumbnail passes)"
+        )
+        self.fast_postprocess_chk.setToolTip(
+            "Each extra yt-dlp post-processor runs a separate full-file ffmpeg copy pass. "
+            "Enable this to skip optional passes for maximum speed."
+        )
+        pp_layout.addWidget(self.fast_postprocess_chk)
+
         chk_grid = QGridLayout()
         chk_grid.setSpacing(8)
         self.embed_subs_chk = QCheckBox("Embed Subtitles (--embed-subs)")
         self.keep_external_subs_chk = QCheckBox("Keep external subtitle file")
-        self.embed_thumb_chk = QCheckBox("Embed Thumbnail (--embed-thumbnail)")
-        self.embed_meta_chk = QCheckBox("Embed Metadata (--embed-metadata)")
-        self.embed_chapters_chk = QCheckBox("Embed Chapters (--embed-chapters)")
+        self.embed_thumb_chk = QCheckBox("Embed Thumbnail (+1 ffmpeg pass)")
+        self.embed_meta_chk = QCheckBox("Embed Metadata (+1 ffmpeg pass)")
+        self.embed_chapters_chk = QCheckBox("Embed Chapters (+1 ffmpeg pass)")
         self.split_chapters_chk = QCheckBox("Split Chapters into separate files")
         self.force_overwrite_chk = QCheckBox("Overwrite existing files")
-        self.sponsorblock_chk = QCheckBox("SponsorBlock: Remove Sponsors")
+        self.sponsorblock_chk = QCheckBox("SponsorBlock: Remove Sponsors (+1 pass)")
 
         checks = (
             (self.embed_subs_chk, 0, 0),
@@ -195,6 +206,15 @@ class AdvanceTab(QWidget):
         for chk, row, col in checks:
             chk_grid.addWidget(chk, row, col)
         pp_layout.addLayout(chk_grid)
+
+        sub_lang_row = QHBoxLayout()
+        sub_lang_row.addWidget(QLabel("Preferred Subtitle Languages:"))
+        self.preferred_sub_langs_edit = QLineEdit()
+        self.preferred_sub_langs_edit.setPlaceholderText(
+            f"{DEFAULT_SUBTITLE_LANGS} (used for auto/batch subtitles)"
+        )
+        sub_lang_row.addWidget(self.preferred_sub_langs_edit, 1)
+        pp_layout.addLayout(sub_lang_row)
         return pp_grp
 
     def _build_clip_group(self) -> QGroupBox:
@@ -239,6 +259,7 @@ class AdvanceTab(QWidget):
         self.mimic_firefox_chk.toggled.connect(self._on_mimic_firefox_toggled)
         self.recheck_firefox_btn.clicked.connect(self.recheck_firefox_requested.emit)
         self.clip_enabled_chk.toggled.connect(self._update_clip_controls)
+        self.fast_postprocess_chk.toggled.connect(self._update_postprocess_controls)
         self.use_aria2c_chk.toggled.connect(self.aria2c_conn_spin.setEnabled)
         self.container_combo.currentTextChanged.connect(self.container_changed.emit)
 
@@ -254,6 +275,7 @@ class AdvanceTab(QWidget):
             self.cookie_file_edit,
             self.proxy_edit,
             self.rate_limit_edit,
+            self.preferred_sub_langs_edit,
             self.extra_args_edit,
         ):
             edit.editingFinished.connect(self.settings_changed.emit)
@@ -261,6 +283,7 @@ class AdvanceTab(QWidget):
         for chk in (
             self.force_ipv4_chk,
             self.use_aria2c_chk,
+            self.fast_postprocess_chk,
             self.embed_subs_chk,
             self.keep_external_subs_chk,
             self.embed_thumb_chk,
@@ -296,6 +319,8 @@ class AdvanceTab(QWidget):
         self.container_combo.setCurrentIndex(max(0, c_idx))
         self.embed_subs_chk.setChecked(cfg.embed_subtitles)
         self.keep_external_subs_chk.setChecked(cfg.keep_external_subtitles)
+        self.preferred_sub_langs_edit.setText(cfg.preferred_sub_langs)
+        self.fast_postprocess_chk.setChecked(cfg.fast_postprocess)
         self.embed_thumb_chk.setChecked(cfg.embed_thumbnail)
         self.embed_meta_chk.setChecked(cfg.embed_metadata)
         self.embed_chapters_chk.setChecked(cfg.embed_chapters)
@@ -306,6 +331,7 @@ class AdvanceTab(QWidget):
 
         self.clip_enabled_chk.setChecked(False)
         self._update_cookie_controls()
+        self._update_postprocess_controls(cfg.fast_postprocess)
         self._update_clip_controls(False)
 
     def save_to_config(self, cfg: AppConfig) -> None:
@@ -323,6 +349,10 @@ class AdvanceTab(QWidget):
         cfg.default_container = self.container_combo.currentText()
         cfg.embed_subtitles = self.embed_subs_chk.isChecked()
         cfg.keep_external_subtitles = self.keep_external_subs_chk.isChecked()
+        cfg.preferred_sub_langs = (
+            self.preferred_sub_langs_edit.text().strip() or DEFAULT_SUBTITLE_LANGS
+        )
+        cfg.fast_postprocess = self.fast_postprocess_chk.isChecked()
         cfg.embed_thumbnail = self.embed_thumb_chk.isChecked()
         cfg.embed_metadata = self.embed_meta_chk.isChecked()
         cfg.embed_chapters = self.embed_chapters_chk.isChecked()
@@ -365,6 +395,17 @@ class AdvanceTab(QWidget):
         self.cookie_mode_combo.setEnabled(not mimic)
         self._browser_row_widget.setEnabled((not mimic) and mode == "browser")
         self._file_row_widget.setEnabled((not mimic) and mode == "file")
+
+    def _update_postprocess_controls(self, fast_enabled: bool) -> None:
+        allow_extra = not fast_enabled
+        for chk in (
+            self.embed_thumb_chk,
+            self.embed_meta_chk,
+            self.embed_chapters_chk,
+            self.split_chapters_chk,
+            self.sponsorblock_chk,
+        ):
+            chk.setEnabled(allow_extra)
 
     def _update_clip_controls(self, enabled: bool) -> None:
         self.clip_start_edit.setEnabled(enabled)

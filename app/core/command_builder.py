@@ -6,6 +6,7 @@ from pathlib import Path
 
 from app.constants import (
     DEFAULT_FILENAME_TEMPLATE,
+    DEFAULT_SUBTITLE_LANGS,
     FIREFOX_IMPERSONATE_TARGET,
     MAX_ARIA2_CONNECTIONS,
     PROGRESS_TEMPLATE,
@@ -127,15 +128,37 @@ def build_analyze_command(
     return cmd
 
 
-def _resolve_output_stem_and_target(req: DownloadRequest) -> tuple[bool, Path, str]:
-    """Return (is_dir_target, out_path, output_template_stem)."""
+def _same_directory(dir_a: str, dir_b: str) -> bool:
+    try:
+        return Path(dir_a).resolve() == Path(dir_b).resolve()
+    except OSError:
+        return dir_a.strip().lower() == dir_b.strip().lower()
+
+
+def _resolve_output_targets(req: DownloadRequest) -> tuple[bool, str, str, str, str]:
+    """Return (is_dir_target, home_dir, temp_dir, exact_target, template_target).
+
+    When temp_dir is active (and distinct from home_dir), exact_target and
+    template_target are relative filenames so yt-dlp applies -P home: and -P temp:.
+    """
     out_path = Path(req.output_path)
     is_dir_target = out_path.is_dir() or not out_path.suffix
+    raw_temp = req.temp_dir.strip()
     if is_dir_target:
+        home_dir = str(out_path)
         tpl = (req.filename_template or DEFAULT_FILENAME_TEMPLATE).strip()
-        return True, out_path, str(out_path / f"{tpl}.%(ext)s")
+        rel_template = f"{tpl}.%(ext)s"
+        if raw_temp and not _same_directory(home_dir, raw_temp):
+            return True, home_dir, raw_temp, rel_template, rel_template
+        full_template = str(out_path / rel_template)
+        return True, "", "", full_template, full_template
+
+    home_dir = str(out_path.parent)
+    rel_template = f"{out_path.stem}.%(ext)s"
+    if raw_temp and not _same_directory(home_dir, raw_temp):
+        return False, home_dir, raw_temp, out_path.name, rel_template
     out_stem = str(out_path.with_suffix(""))
-    return False, out_path, f"{out_stem}.%(ext)s"
+    return False, "", "", str(out_path), f"{out_stem}.%(ext)s"
 
 
 def _append_subtitle_args(cmd: list[str], req: DownloadRequest) -> None:
@@ -172,14 +195,15 @@ def _append_subtitle_args(cmd: list[str], req: DownloadRequest) -> None:
                 cmd.append("--write-subs")
         else:
             cmd.append("--write-subs")
-        cmd.extend(["--sub-langs", "all,-live_chat"])
+        sub_langs = (req.preferred_sub_langs or DEFAULT_SUBTITLE_LANGS).strip()
+        cmd.extend(["--sub-langs", sub_langs or DEFAULT_SUBTITLE_LANGS])
 
 
 def _append_format_args(
     cmd: list[str],
     req: DownloadRequest,
     is_dir_target: bool,
-    out_path: Path,
+    exact_target: str,
     template_target: str,
 ) -> None:
     if req.mode == "subtitle":
@@ -194,6 +218,7 @@ def _append_format_args(
         cmd.extend(["-f", fmt_expr, "-o", template_target])
         return
 
+    is_preset_mode = not req.video_format_id and not req.audio_format_id
     if req.video_format_id and req.audio_format_id:
         fmt_expr = (
             f"{req.video_format_id}+{req.audio_format_id}/"
@@ -207,6 +232,9 @@ def _append_format_args(
         fmt_expr = _preset_format_expr(req.quality_preset, req.audio_quality_preset)
     cmd.extend(["-f", fmt_expr])
 
+    if is_preset_mode and req.container_format == "mp4" and req.quality_preset != "audio":
+        cmd.extend(["-S", "ext:mp4:m4a"])
+
     use_container = (
         bool(req.container_format)
         and req.container_format != "auto"
@@ -215,18 +243,20 @@ def _append_format_args(
     if use_container:
         cmd.extend(["--merge-output-format", req.container_format])
     if use_container and not is_dir_target:
-        cmd.extend(["-o", str(out_path)])
+        cmd.extend(["-o", exact_target])
     else:
         cmd.extend(["-o", template_target])
 
 
 def _append_postprocess_args(cmd: list[str], req: DownloadRequest) -> None:
-    if req.mode == "combined":
+    if req.mode == "combined" and not req.fast_postprocess:
         if req.embed_thumbnail:
             cmd.append("--embed-thumbnail")
         if req.embed_metadata:
             cmd.append("--embed-metadata")
-        if req.embed_chapters:
+            if not req.embed_chapters:
+                cmd.append("--no-embed-chapters")
+        elif req.embed_chapters:
             cmd.append("--embed-chapters")
         if req.split_chapters:
             cmd.append("--split-chapters")
@@ -288,13 +318,17 @@ def build_download_command(
             [
                 "--downloader",
                 aria2c_exe,
+                "--downloader",
+                "dash,m3u8:native",
                 "--downloader-args",
                 f"aria2c:-x {conns} -s {conns} -k 1M --summary-interval=1",
             ]
         )
 
-    is_dir_target, out_path, template_target = _resolve_output_stem_and_target(req)
-    _append_format_args(cmd, req, is_dir_target, out_path, template_target)
+    is_dir_target, home_dir, temp_dir, exact_target, template_target = _resolve_output_targets(req)
+    if home_dir and temp_dir:
+        cmd.extend(["-P", f"home:{home_dir}", "-P", f"temp:{temp_dir}"])
+    _append_format_args(cmd, req, is_dir_target, exact_target, template_target)
     _append_subtitle_args(cmd, req)
     _append_postprocess_args(cmd, req)
 

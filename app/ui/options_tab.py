@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,7 +22,12 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import AppConfig
-from app.constants import CONTAINERS, DEFAULT_FILENAME_TEMPLATE, MAX_LOG_LINES
+from app.constants import (
+    CONTAINERS,
+    DEFAULT_FILENAME_TEMPLATE,
+    LOG_FLUSH_INTERVAL_MS,
+    MAX_LOG_LINES,
+)
 from app.icons import REFRESH_SVG, svg_icon
 from app.services.workers import ToolProbeWorker
 
@@ -40,6 +45,11 @@ class OptionsTab(QWidget):
         super().__init__(parent)
         self._config = config
         self._probe_worker: ToolProbeWorker | None = None
+        self._pending_logs: list[str] = []
+        self._log_timer = QTimer(self)
+        self._log_timer.setSingleShot(True)
+        self._log_timer.setInterval(LOG_FLUSH_INTERVAL_MS)
+        self._log_timer.timeout.connect(self._flush_logs)
         self._build_ui()
         self.load_from_config(config)
         self._connect_signals()
@@ -105,6 +115,20 @@ class OptionsTab(QWidget):
         dir_row.addWidget(self.output_dir_edit, 1)
         dir_row.addWidget(self.output_dir_browse)
         out_form.addRow("Download Folder:", dir_row)
+
+        self.use_temp_dir_chk = QCheckBox(
+            "Stage downloads & post-processing in fast temp folder (recommended for HDD)"
+        )
+        out_form.addRow("", self.use_temp_dir_chk)
+
+        temp_row = QHBoxLayout()
+        temp_row.setContentsMargins(0, 0, 0, 0)
+        self.temp_dir_edit = QLineEdit()
+        self.temp_dir_edit.setPlaceholderText("Auto (System Temp on SSD)")
+        self.temp_dir_browse = QPushButton("Browse")
+        temp_row.addWidget(self.temp_dir_edit, 1)
+        temp_row.addWidget(self.temp_dir_browse)
+        out_form.addRow("Temp Staging Folder:", temp_row)
 
         self.template_edit = QLineEdit()
         self.template_edit.setPlaceholderText(DEFAULT_FILENAME_TEMPLATE)
@@ -180,6 +204,9 @@ class OptionsTab(QWidget):
         self.detect_btn.clicked.connect(self.refresh_detected_tools)
         self.update_btn.clicked.connect(self.update_ytdlp_requested.emit)
         self.output_dir_browse.clicked.connect(self._browse_output_dir)
+        self.use_temp_dir_chk.toggled.connect(self._on_use_temp_dir_toggled)
+        self.temp_dir_browse.clicked.connect(self._browse_temp_dir)
+        self.temp_dir_edit.editingFinished.connect(self.settings_changed.emit)
 
         for edit in (self.ytdlp_edit, self.ffmpeg_edit, self.aria2c_edit):
             edit.editingFinished.connect(self._on_exe_changed)
@@ -192,16 +219,17 @@ class OptionsTab(QWidget):
         self.auto_analyze_chk.toggled.connect(lambda _v: self.settings_changed.emit())
         self.always_on_top_chk.toggled.connect(self._on_top_toggled)
 
-        self.clear_log_btn.clicked.connect(self.log_view.clear)
-        self.copy_log_btn.clicked.connect(
-            lambda: QApplication.clipboard().setText(self.log_view.toPlainText())
-        )
+        self.clear_log_btn.clicked.connect(self._clear_logs)
+        self.copy_log_btn.clicked.connect(self._copy_logs)
 
     def load_from_config(self, cfg: AppConfig) -> None:
         self.ytdlp_edit.setText(cfg.ytdlp_path)
         self.ffmpeg_edit.setText(cfg.ffmpeg_path)
         self.aria2c_edit.setText(cfg.aria2c_path)
         self.output_dir_edit.setText(cfg.default_output_dir)
+        self.use_temp_dir_chk.setChecked(cfg.use_temp_dir)
+        self.temp_dir_edit.setText(cfg.temp_dir)
+        self._update_temp_dir_controls(cfg.use_temp_dir)
         self.template_edit.setText(cfg.filename_template)
         idx = self.default_container_combo.findText(cfg.default_container)
         self.default_container_combo.setCurrentIndex(max(0, idx))
@@ -214,6 +242,8 @@ class OptionsTab(QWidget):
         cfg.ffmpeg_path = self.ffmpeg_edit.text().strip()
         cfg.aria2c_path = self.aria2c_edit.text().strip()
         cfg.default_output_dir = self.output_dir_edit.text().strip()
+        cfg.use_temp_dir = self.use_temp_dir_chk.isChecked()
+        cfg.temp_dir = self.temp_dir_edit.text().strip()
         cfg.filename_template = self.template_edit.text().strip() or DEFAULT_FILENAME_TEMPLATE
         cfg.default_container = self.default_container_combo.currentText()
         cfg.monitor_clipboard = self.monitor_clip_chk.isChecked()
@@ -289,7 +319,25 @@ class OptionsTab(QWidget):
         label.style().polish(label)
 
     def append_log(self, line: str) -> None:
-        self.log_view.appendPlainText(line)
+        self._pending_logs.append(line)
+        if not self._log_timer.isActive():
+            self._log_timer.start()
+
+    def _flush_logs(self) -> None:
+        if not self._pending_logs:
+            return
+        batch = "\n".join(self._pending_logs)
+        self._pending_logs.clear()
+        self.log_view.appendPlainText(batch)
+
+    def _clear_logs(self) -> None:
+        self._pending_logs.clear()
+        self._log_timer.stop()
+        self.log_view.clear()
+
+    def _copy_logs(self) -> None:
+        self._flush_logs()
+        QApplication.clipboard().setText(self.log_view.toPlainText())
 
     def set_updating_ytdlp(self, busy: bool, status_text: str = "") -> None:
         self.update_btn.setEnabled(not busy)
@@ -319,6 +367,23 @@ class OptionsTab(QWidget):
         if path:
             target_edit.setText(path)
             self._on_exe_changed()
+
+    def _on_use_temp_dir_toggled(self, checked: bool) -> None:
+        self._update_temp_dir_controls(checked)
+        self.settings_changed.emit()
+
+    def _update_temp_dir_controls(self, enabled: bool) -> None:
+        self.temp_dir_edit.setEnabled(enabled)
+        self.temp_dir_browse.setEnabled(enabled)
+
+    def _browse_temp_dir(self) -> None:
+        start_dir = self.temp_dir_edit.text().strip() or self._config.resolved_temp_dir()
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select Fast Temp Staging Folder", start_dir
+        )
+        if folder:
+            self.temp_dir_edit.setText(folder)
+            self.settings_changed.emit()
 
     def _browse_output_dir(self) -> None:
         start_dir = self.output_dir_edit.text().strip() or self._config.resolved_output_dir()

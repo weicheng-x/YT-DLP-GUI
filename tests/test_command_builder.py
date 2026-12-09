@@ -70,8 +70,9 @@ def test_auto_sub_fallback_for_direct_and_batch_downloads(tmp_path: Path) -> Non
     )
     cmd = build_download_command("yt-dlp", req)
     assert "--embed-subs" in cmd
-    assert "all,-live_chat" in cmd
+    assert "en.*,en" in cmd
     assert "bestvideo[height<=720]+bestaudio/best[height<=720]/best" in cmd
+    assert "-S" in cmd and cmd[cmd.index("-S") + 1] == "ext:mp4:m4a"
     assert cmd[cmd.index("-o") + 1].endswith("%(title)s.%(ext)s")
 
 
@@ -104,7 +105,7 @@ def test_batch_audio_quality_presets_and_subtitle_modes(tmp_path: Path) -> None:
     )
     assert "--write-subs" in cmd_med
     assert "--embed-subs" not in cmd_med
-    assert "all,-live_chat" in cmd_med
+    assert "en.*,en" in cmd_med
 
     req_video_only = DownloadRequest(
         url="https://example.com/v2",
@@ -127,3 +128,83 @@ def test_batch_audio_quality_presets_and_subtitle_modes(tmp_path: Path) -> None:
     )
     cmd_am = build_download_command("yt-dlp", req_audio_med)
     assert cmd_am[cmd_am.index("-f") + 1] == "bestaudio[abr<=128]/bestaudio/best"
+
+
+def test_temp_dir_staging_uses_relative_output_and_paths_flags(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    temp_dir = tmp_path / "ssd_temp"
+    out_dir.mkdir()
+    temp_dir.mkdir()
+
+    # File target
+    req_file = DownloadRequest(
+        url="https://example.com/v",
+        output_path=str(out_dir / "My Video.mp4"),
+        temp_dir=str(temp_dir),
+        container_format="mp4",
+    )
+    cmd_file = build_download_command("yt-dlp", req_file)
+    assert f"home:{out_dir}" in cmd_file
+    assert f"temp:{temp_dir}" in cmd_file
+    assert cmd_file[cmd_file.index("-o") + 1] == "My Video.mp4"
+
+    # Directory target
+    req_dir = DownloadRequest(
+        url="https://example.com/v",
+        output_path=str(out_dir),
+        temp_dir=str(temp_dir),
+        container_format="mkv",
+    )
+    cmd_dir = build_download_command("yt-dlp", req_dir)
+    assert f"home:{out_dir}" in cmd_dir
+    assert f"temp:{temp_dir}" in cmd_dir
+    assert cmd_dir[cmd_dir.index("-o") + 1] == "%(title)s.%(ext)s"
+
+    # Same directory skips -P temp:
+    req_same = DownloadRequest(
+        url="https://example.com/v",
+        output_path=str(out_dir / "Same.mkv"),
+        temp_dir=str(out_dir),
+    )
+    cmd_same = build_download_command("yt-dlp", req_same)
+    assert "-P" not in cmd_same
+
+
+def test_fast_postprocess_metadata_chapters_aria2_and_sub_langs() -> None:
+    req_fast = DownloadRequest(
+        url="https://example.com/v",
+        output_path=r"C:\Temp\out.mp4",
+        fast_postprocess=True,
+        embed_metadata=True,
+        embed_chapters=True,
+        embed_thumbnail=True,
+        split_chapters=True,
+        sponsorblock_remove=True,
+        use_aria2c=True,
+        auto_sub_fallback=True,
+        preferred_sub_langs="ja,en",
+    )
+    cmd_fast = build_download_command("yt-dlp", req_fast, aria2c_exe="aria2c")
+    for flag in (
+        "--embed-metadata",
+        "--embed-chapters",
+        "--embed-thumbnail",
+        "--split-chapters",
+        "--sponsorblock-remove",
+    ):
+        assert flag not in cmd_fast
+    assert "dash,m3u8:native" in cmd_fast
+    assert "ja,en" in cmd_fast
+
+    # embed_metadata=True with embed_chapters=False must emit --no-embed-chapters
+    req_meta_only = DownloadRequest(
+        url="https://example.com/v",
+        output_path=r"C:\Temp\out.mkv",
+        fast_postprocess=False,
+        embed_metadata=True,
+        embed_chapters=False,
+    )
+    cmd_meta = build_download_command("yt-dlp", req_meta_only)
+    assert "--embed-metadata" in cmd_meta
+    assert "--no-embed-chapters" in cmd_meta
+    assert "--embed-chapters" not in cmd_meta

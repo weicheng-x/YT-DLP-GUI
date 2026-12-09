@@ -55,3 +55,18 @@ def test_detect_stream_stage_and_stage_progress_label() -> None:
     p = ProgressInfo(stream_stage="Audio")
     apply_progress_payload("1048576|2097152|NA|524288| 50.0%|downloading|0|0", p)
     assert p.status == "Downloading Audio (50.0%)"
+
+
+def test_postprocess_stages_and_movefiles_destination() -> None:
+    assert detect_postprocess_status("[SponsorBlock] Fetching segments") == "Fetching SponsorBlock..."
+    assert detect_postprocess_status("[ModifyChapters] Removing chapters") == "Cutting sponsors..."
+    assert detect_postprocess_status("[VideoRemuxer] Remuxing video") == "Remuxing..."
+    assert detect_postprocess_status("[Metadata] Adding metadata") == "Embedding metadata..."
+    assert detect_postprocess_status("[EmbedThumbnail] AtomicParsley") == "Embedding thumbnail..."
+    assert detect_postprocess_status("[MoveFiles] Moving file \"a\" to \"b\"") == "Moving to folder..."
+    assert (
+        detect_destination_path(
+            r'[MoveFiles] Moving file "E:\yt-dlp-temp\video.mp4" to "D:\Downloads\video.mp4"'
+        )
+        == r"D:\Downloads\video.mp4"
+    )

@@ -7,14 +7,17 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from app.constants import (
     APP_NAME,
     DEFAULT_CONCURRENT_DOWNLOADS,
+    DEFAULT_CONCURRENT_FRAGMENTS,
     DEFAULT_CONTAINER,
     DEFAULT_FILENAME_TEMPLATE,
+    DEFAULT_SUBTITLE_LANGS,
 )
 from app.core.validation import sanitize_filename
 
@@ -22,6 +25,7 @@ __all__ = [
     "AppConfig",
     "app_base_dir",
     "default_downloads_dir",
+    "default_temp_dir",
     "find_executable",
     "managed_bin_dir",
     "sanitize_filename",
@@ -51,6 +55,11 @@ def default_downloads_dir() -> str:
     if downloads.exists():
         return str(downloads)
     return str(Path.home())
+
+
+def default_temp_dir() -> str:
+    """Return the OS temporary staging directory for fast download/post-processing I/O."""
+    return str(Path(tempfile.gettempdir()) / APP_NAME)
 
 
 def find_executable(name: str, configured_path: str = "") -> str:
@@ -93,6 +102,8 @@ class AppConfig:
 
     # Blank means dynamically resolve user's system Downloads at runtime (no PII baked in)
     default_output_dir: str = ""
+    use_temp_dir: bool = True
+    temp_dir: str = ""
     filename_template: str = DEFAULT_FILENAME_TEMPLATE
     default_container: str = DEFAULT_CONTAINER
 
@@ -110,13 +121,15 @@ class AppConfig:
     rate_limit: str = ""
     use_aria2c: bool = False
     aria2c_connections: int = 16
-    concurrent_fragments: int = 4
+    concurrent_fragments: int = DEFAULT_CONCURRENT_FRAGMENTS
     max_concurrent_downloads: int = DEFAULT_CONCURRENT_DOWNLOADS
     embed_subtitles: bool = True
     keep_external_subtitles: bool = False
+    preferred_sub_langs: str = DEFAULT_SUBTITLE_LANGS
+    fast_postprocess: bool = False
     embed_thumbnail: bool = False
-    embed_metadata: bool = True
-    embed_chapters: bool = True
+    embed_metadata: bool = False
+    embed_chapters: bool = False
     split_chapters: bool = False
     force_overwrite: bool = True
     sponsorblock_remove: bool = False
@@ -159,6 +172,11 @@ class AppConfig:
         """Return configured download directory or dynamic OS Downloads folder."""
         cleaned = self.default_output_dir.strip()
         return cleaned if cleaned else default_downloads_dir()
+
+    def resolved_temp_dir(self) -> str:
+        """Return configured temp staging directory or dynamic OS temp folder."""
+        cleaned = self.temp_dir.strip()
+        return cleaned if cleaned else default_temp_dir()
 
     def resolved_ytdlp(self) -> str:
         return find_executable("yt-dlp", self.ytdlp_path)

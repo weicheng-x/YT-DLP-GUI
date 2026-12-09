@@ -22,6 +22,7 @@ UNIT_MULTIPLIERS: dict[str, int] = {
     "gib": 1024**3,
 }
 
+_MOVEFILES_DEST_RE = re.compile(r'\[MoveFiles\]\s+Moving file\s+".+?"\s+to\s+"(.+)"')
 _MERGER_DEST_RE = re.compile(r'\[Merger\]\s+Merging formats into\s+"(.+)"')
 _DOWNLOAD_DEST_RE = re.compile(r"\[download\]\s+Destination:\s+(.+)")
 
@@ -129,15 +130,32 @@ def detect_postprocess_status(line: str) -> str | None:
         return "Embedding subtitles..."
     if "[Merger]" in line:
         return "Merging..."
-    if "[Metadata]" in line or "[EmbedThumbnail]" in line:
-        return "Post-processing..."
+    if "[SponsorBlock]" in line:
+        return "Fetching SponsorBlock..."
+    if "[ModifyChapters]" in line:
+        return "Cutting sponsors..."
+    if "[SplitChapters]" in line:
+        return "Splitting chapters..."
+    if "[VideoRemuxer]" in line:
+        return "Remuxing..."
+    if "[VideoConvertor]" in line:
+        return "Converting..."
+    if "[ThumbnailsConvertor]" in line or "[EmbedThumbnail]" in line:
+        return "Embedding thumbnail..."
+    if "[Metadata]" in line:
+        return "Embedding metadata..."
+    if "[MoveFiles]" in line:
+        return "Moving to folder..."
     if "[ExtractAudio]" in line or "[Fixup" in line:
         return "Processing..."
     return None
 
 
 def detect_destination_path(line: str) -> str | None:
-    """Extract output file path from yt-dlp Merger or Download destination lines."""
+    """Extract output file path from yt-dlp MoveFiles, Merger, or Download destination lines."""
+    moved = _MOVEFILES_DEST_RE.search(line)
+    if moved:
+        return moved.group(1).strip()
     merger = _MERGER_DEST_RE.search(line)
     if merger:
         return merger.group(1).strip()

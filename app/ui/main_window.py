@@ -449,6 +449,16 @@ class MainWindow(QMainWindow):
             return False
         return box.clickedButton() == cont_btn
 
+    def _resolve_active_temp_dir(self) -> str:
+        if not self.config.use_temp_dir:
+            return ""
+        temp_dir = self.config.resolved_temp_dir()
+        try:
+            Path(temp_dir).mkdir(parents=True, exist_ok=True)
+            return temp_dir
+        except OSError:
+            return ""
+
     def _build_request(
         self,
         url: str,
@@ -492,12 +502,15 @@ class MainWindow(QMainWindow):
             use_aria2c=use_aria2c,
             aria2c_connections=self.config.aria2c_connections,
             concurrent_fragments=self.config.concurrent_fragments,
+            temp_dir=self._resolve_active_temp_dir(),
             container_format=self.config.default_container,
             embed_subtitles=embed_subs,
             keep_external_subtitles=self.config.keep_external_subtitles,
+            preferred_sub_langs=self.config.preferred_sub_langs,
             auto_sub_fallback=auto_sub_fallback,
             quality_preset=quality_preset,
             filename_template=self.config.filename_template,
+            fast_postprocess=self.config.fast_postprocess,
             embed_thumbnail=self.config.embed_thumbnail,
             embed_metadata=self.config.embed_metadata,
             embed_chapters=self.config.embed_chapters,
@@ -548,8 +561,10 @@ class MainWindow(QMainWindow):
         needs_ffmpeg = mode == "combined" and (
             self.main_tab.selected_video_format() is not None
             or self.config.embed_subtitles
-            or self.config.embed_thumbnail
-            or self.config.embed_metadata
+            or (
+                not self.config.fast_postprocess
+                and (self.config.embed_thumbnail or self.config.embed_metadata)
+            )
         )
         if not self._confirm_ffmpeg_if_needed(needs_ffmpeg, ffmpeg_exe):
             return
@@ -632,6 +647,7 @@ class MainWindow(QMainWindow):
         embed_subs = dlg.embed_subtitles()
         keep_ext_subs = dlg.keep_external_subtitles()
 
+        active_temp_dir = self._resolve_active_temp_dir()
         for url in dlg.selected_urls():
             req = DownloadRequest(
                 url=url,
@@ -648,13 +664,16 @@ class MainWindow(QMainWindow):
                 use_aria2c=self.config.use_aria2c and bool(aria2c_exe),
                 aria2c_connections=self.config.aria2c_connections,
                 concurrent_fragments=self.config.concurrent_fragments,
+                temp_dir=active_temp_dir,
                 container_format=container,
                 embed_subtitles=embed_subs,
                 keep_external_subtitles=keep_ext_subs,
+                preferred_sub_langs=self.config.preferred_sub_langs,
                 auto_sub_fallback=dl_subs,
                 quality_preset=preset,
                 audio_quality_preset=audio_preset,
                 filename_template=self.config.filename_template,
+                fast_postprocess=self.config.fast_postprocess,
                 embed_thumbnail=self.config.embed_thumbnail,
                 embed_metadata=self.config.embed_metadata,
                 embed_chapters=self.config.embed_chapters,

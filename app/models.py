@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.constants import DEFAULT_CONCURRENT_FRAGMENTS, DEFAULT_SUBTITLE_LANGS
+
 CODEC_PREFIX_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
     (("avc1", "h264"), "H.264"),
     (("hev1", "hvc1", "hevc", "h265"), "HEVC"),
@@ -209,18 +211,21 @@ class DownloadRequest:
     rate_limit: str = ""
     use_aria2c: bool = False
     aria2c_connections: int = 16
-    concurrent_fragments: int = 4
+    concurrent_fragments: int = DEFAULT_CONCURRENT_FRAGMENTS
+    temp_dir: str = ""
     container_format: str = "mkv"
     embed_subtitles: bool = True
     keep_external_subtitles: bool = False
+    preferred_sub_langs: str = DEFAULT_SUBTITLE_LANGS
     auto_sub_fallback: bool = False
     quality_preset: str = "best"
     audio_quality_preset: str = "best"
     title_hint: str = ""
     filename_template: str = "%(title)s"
+    fast_postprocess: bool = False
     embed_thumbnail: bool = False
-    embed_metadata: bool = True
-    embed_chapters: bool = True
+    embed_metadata: bool = False
+    embed_chapters: bool = False
     split_chapters: bool = False
     force_overwrite: bool = True
     sponsorblock_remove: bool = False

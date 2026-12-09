@@ -69,7 +69,12 @@ class DownloadsTab(QWidget):
     def __init__(self, max_concurrent: int = DEFAULT_CONCURRENT_DOWNLOADS, parent=None) -> None:
         super().__init__(parent)
         self._row_by_job: dict[str, int] = {}
+        self._bar_by_job: dict[str, QProgressBar] = {}
         self._action_state_by_job: dict[str, str] = {}
+        self._last_status_by_job: dict[str, str] = {}
+        self._last_title_by_job: dict[str, str] = {}
+        self._last_dest_by_job: dict[str, str] = {}
+        self._last_fmt_by_job: dict[str, str] = {}
         self._last_paint_by_job: dict[str, float] = {}
         self._mono_font = QFont("Consolas", 9)
         self._mono_font.setStyleHint(QFont.StyleHint.Monospace)
@@ -181,6 +186,7 @@ class DownloadsTab(QWidget):
         bar_layout = QHBoxLayout(bar_wrap)
         bar_layout.setContentsMargins(6, 4, 6, 4)
         bar_layout.addWidget(bar)
+        self._bar_by_job[job.job_id] = bar
         self.table.setCellWidget(row, _COL_PROGRESS, bar_wrap)
 
         self.update_job(job)
@@ -192,16 +198,21 @@ class DownloadsTab(QWidget):
             return
         action_key = _actions_state_key(job.status)
         prev_action_key = self._action_state_by_job.get(job.job_id)
+        prev_status = self._last_status_by_job.get(job.job_id, "")
         now = time.monotonic()
         last_paint = self._last_paint_by_job.get(job.job_id, 0.0)
         p = job.progress
+        same_stage = job.status == prev_status or (
+            job.status.startswith("Downloading") and prev_status.startswith("Downloading")
+        )
         if (
             prev_action_key == action_key
-            and 0.0 < p.percent < 100.0
+            and same_stage
             and (now - last_paint) < _UI_THROTTLE_SECS
         ):
             return
         self._last_paint_by_job[job.job_id] = now
+        self._last_status_by_job[job.job_id] = job.status
 
         title_item = self.table.item(row, _COL_VIDEO)
         fmt_item = self.table.item(row, _COL_FORMAT)
@@ -210,9 +221,18 @@ class DownloadsTab(QWidget):
         if not (title_item and fmt_item and size_item and status_item):
             return
 
-        title_item.setText(job.title)
-        title_item.setToolTip(f"{job.title}\n{job.request.url}\n-> {job.final_output_path}")
-        fmt_item.setText(job.format_summary)
+        if (
+            self._last_title_by_job.get(job.job_id) != job.title
+            or self._last_dest_by_job.get(job.job_id) != job.final_output_path
+        ):
+            self._last_title_by_job[job.job_id] = job.title
+            self._last_dest_by_job[job.job_id] = job.final_output_path
+            title_item.setText(job.title)
+            title_item.setToolTip(f"{job.title}\n{job.request.url}\n-> {job.final_output_path}")
+
+        if self._last_fmt_by_job.get(job.job_id) != job.format_summary:
+            self._last_fmt_by_job[job.job_id] = job.format_summary
+            fmt_item.setText(job.format_summary)
 
         size_txt = format_bytes(p.downloaded_bytes)
         if p.total_bytes > 0:
@@ -227,11 +247,9 @@ class DownloadsTab(QWidget):
         if job.error_message:
             status_item.setToolTip(job.error_message)
 
-        bar_wrap = self.table.cellWidget(row, _COL_PROGRESS)
-        if bar_wrap:
-            bar = bar_wrap.findChild(QProgressBar)
-            if bar:
-                bar.setValue(round(p.percent))
+        bar = self._bar_by_job.get(job.job_id)
+        if bar is not None:
+            bar.setValue(round(p.percent))
 
         if prev_action_key != action_key:
             self._action_state_by_job[job.job_id] = action_key
@@ -239,7 +257,12 @@ class DownloadsTab(QWidget):
 
     def remove_job(self, job_id: str) -> None:
         row = self._row_by_job.pop(job_id, None)
+        self._bar_by_job.pop(job_id, None)
         self._action_state_by_job.pop(job_id, None)
+        self._last_status_by_job.pop(job_id, None)
+        self._last_title_by_job.pop(job_id, None)
+        self._last_dest_by_job.pop(job_id, None)
+        self._last_fmt_by_job.pop(job_id, None)
         self._last_paint_by_job.pop(job_id, None)
         if row is None:
             return

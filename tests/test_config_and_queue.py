@@ -24,6 +24,11 @@ def test_app_config_default_output_dir_is_empty_and_resolves_dynamically(tmp_pat
         assert raw["default_output_dir"] == ""
         loaded = AppConfig.load()
         assert loaded.default_output_dir == ""
+        assert loaded.temp_dir == ""
+        assert loaded.use_temp_dir is True
+        assert Path(loaded.resolved_temp_dir()).name == "yt-dlp-gui"
+        assert loaded.concurrent_fragments == 8
+        assert loaded.preferred_sub_langs == "en.*,en"
 
 
 def test_app_config_handles_corrupted_json(tmp_path: Path) -> None:

@@ -82,6 +82,7 @@ class MainTab(QWidget):
         self._is_analyzing = False
         self._is_sniffing = False
         self._user_edited_path = False
+        self._last_status_style: tuple[bool, bool, bool] | None = None
 
         self._build_ui()
         self._connect_signals()
@@ -553,13 +554,18 @@ class MainTab(QWidget):
     def set_status_text(self, text: str) -> None:
         self.stat_status.setText(text)
         lower = text.lower()
-        self.stat_status.setProperty(
-            "statusOk", lower in ("done", "ready") or "added to downloads" in lower
+        style_flags = (
+            lower in ("done", "ready") or "added to downloads" in lower,
+            "error" in lower or "failed" in lower,
+            "cancel" in lower,
         )
-        self.stat_status.setProperty("statusErr", "error" in lower or "failed" in lower)
-        self.stat_status.setProperty("statusWarn", "cancel" in lower)
-        self.stat_status.style().unpolish(self.stat_status)
-        self.stat_status.style().polish(self.stat_status)
+        if style_flags != self._last_status_style:
+            self._last_status_style = style_flags
+            self.stat_status.setProperty("statusOk", style_flags[0])
+            self.stat_status.setProperty("statusErr", style_flags[1])
+            self.stat_status.setProperty("statusWarn", style_flags[2])
+            self.stat_status.style().unpolish(self.stat_status)
+            self.stat_status.style().polish(self.stat_status)
 
     def reset_stats(self, downloader: str = "Native") -> None:
         self.stat_downloader.setText(downloader)

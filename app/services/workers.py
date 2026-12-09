@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from dataclasses import replace
@@ -16,6 +17,7 @@ from PySide6.QtCore import QThread, Signal
 from app.constants import (
     DOWNLOAD_URL_TIMEOUT_SECS,
     HTTP_USER_AGENT,
+    PROGRESS_EMIT_INTERVAL_SECS,
     PROGRESS_PREFIX,
     THUMBNAIL_TIMEOUT_SECS,
     YTDLP_RELEASE_URL,
@@ -54,8 +56,6 @@ class AnalyzeWorker(QThread):
         self.url = url
         self._proc: subprocess.Popen[str] | None = None
         self._cancelled = False
-        self._completed_streams = 0
-        self._stream_finished = False
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -129,6 +129,7 @@ class DownloadWorker(QThread):
         self._cancelled = False
         self._completed_streams = 0
         self._stream_finished = False
+        self._last_progress_emit = 0.0
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -139,7 +140,14 @@ class DownloadWorker(QThread):
             apply_progress_payload(line[len(PROGRESS_PREFIX):], progress)
             if progress.status == "Finalizing...":
                 self._stream_finished = True
-            self.progress_updated.emit(self.job_id, replace(progress))
+            now = time.monotonic()
+            if (
+                progress.status == "Finalizing..."
+                or progress.percent >= 100.0
+                or (now - self._last_progress_emit) >= PROGRESS_EMIT_INTERVAL_SECS
+            ):
+                self._last_progress_emit = now
+                self.progress_updated.emit(self.job_id, replace(progress))
             return None
 
         self.log_line.emit(line)
@@ -158,9 +166,17 @@ class DownloadWorker(QThread):
         stage_status = detect_postprocess_status(line)
         if stage_status:
             progress.status = stage_status
+            progress.speed_bytes = 0.0
+            self._last_progress_emit = time.monotonic()
             self.progress_updated.emit(self.job_id, replace(progress))
         elif self.downloader_name.lower() == "aria2c" and apply_aria2_line(line, progress):
-            self.progress_updated.emit(self.job_id, replace(progress))
+            now = time.monotonic()
+            if (
+                progress.percent >= 100.0
+                or (now - self._last_progress_emit) >= PROGRESS_EMIT_INTERVAL_SECS
+            ):
+                self._last_progress_emit = now
+                self.progress_updated.emit(self.job_id, replace(progress))
 
         if line.startswith("ERROR:"):
             return line
@@ -187,6 +203,7 @@ class DownloadWorker(QThread):
     def run(self) -> None:
         self._completed_streams = 0
         self._stream_finished = False
+        self._last_progress_emit = 0.0
         self.log_line.emit(f"[{self.job_id}] $ {redact_command_for_log(self.cmd)}")
         progress = ProgressInfo(downloader=self.downloader_name, status="Starting...")
         self.progress_updated.emit(self.job_id, replace(progress))
