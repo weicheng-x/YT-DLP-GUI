@@ -13,11 +13,13 @@ from pathlib import Path
 
 from app.constants import (
     APP_NAME,
+    CONFIG_SCHEMA_VERSION,
     DEFAULT_CONCURRENT_DOWNLOADS,
     DEFAULT_CONCURRENT_FRAGMENTS,
     DEFAULT_CONTAINER,
     DEFAULT_FILENAME_TEMPLATE,
     DEFAULT_SUBTITLE_LANGS,
+    LEGACY_DEFAULT_SUBTITLE_LANGS,
 )
 from app.core.validation import sanitize_filename
 
@@ -137,6 +139,7 @@ class AppConfig:
 
     window_width: int = 860
     window_height: int = 560
+    config_version: int = CONFIG_SCHEMA_VERSION
 
     @classmethod
     def config_file_path(cls) -> Path:
@@ -153,6 +156,11 @@ class AppConfig:
                 return cls()
             valid_keys = set(cls.__dataclass_fields__.keys())
             filtered = {k: v for k, v in data.items() if k in valid_keys}
+            raw_version = data.get("config_version", 1)
+            if not isinstance(raw_version, int) or raw_version < CONFIG_SCHEMA_VERSION:
+                if filtered.get("preferred_sub_langs") == LEGACY_DEFAULT_SUBTITLE_LANGS:
+                    filtered["preferred_sub_langs"] = DEFAULT_SUBTITLE_LANGS
+                filtered["config_version"] = CONFIG_SCHEMA_VERSION
             return cls(**filtered)
         except (OSError, json.JSONDecodeError, TypeError) as exc:
             logger.warning("Failed to load config from %s: %s", path, exc)

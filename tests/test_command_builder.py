@@ -70,7 +70,7 @@ def test_auto_sub_fallback_for_direct_and_batch_downloads(tmp_path: Path) -> Non
     )
     cmd = build_download_command("yt-dlp", req)
     assert "--embed-subs" in cmd
-    assert "en.*,en" in cmd
+    assert "all,-live_chat" in cmd
     assert "bestvideo[height<=720]+bestaudio/best[height<=720]/best" in cmd
     assert "-S" in cmd and cmd[cmd.index("-S") + 1] == "ext:mp4:m4a"
     assert cmd[cmd.index("-o") + 1].endswith("%(title)s.%(ext)s")
@@ -105,7 +105,7 @@ def test_batch_audio_quality_presets_and_subtitle_modes(tmp_path: Path) -> None:
     )
     assert "--write-subs" in cmd_med
     assert "--embed-subs" not in cmd_med
-    assert "en.*,en" in cmd_med
+    assert "all,-live_chat" in cmd_med
 
     req_video_only = DownloadRequest(
         url="https://example.com/v2",
@@ -208,3 +208,18 @@ def test_fast_postprocess_metadata_chapters_aria2_and_sub_langs() -> None:
     assert "--embed-metadata" in cmd_meta
     assert "--no-embed-chapters" in cmd_meta
     assert "--embed-chapters" not in cmd_meta
+
+
+def test_batch_external_subtitles_for_tver_without_soft_embed(tmp_path: Path) -> None:
+    req = DownloadRequest(
+        url="https://tver.jp/episodes/eps5ywfigm",
+        output_path=str(tmp_path),
+        mode="combined",
+        auto_sub_fallback=True,
+        embed_subtitles=False,
+        keep_external_subtitles=False,
+    )
+    cmd = build_download_command("yt-dlp", req)
+    assert "--write-subs" in cmd
+    assert "--embed-subs" not in cmd
+    assert cmd[cmd.index("--sub-langs") + 1] == "all,-live_chat"

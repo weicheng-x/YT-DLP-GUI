@@ -18,7 +18,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.constants import AUDIO_QUALITY_PRESETS, CONTAINERS, QUALITY_PRESETS
+from app.constants import (
+    AUDIO_QUALITY_PRESETS,
+    CONTAINERS,
+    DEFAULT_SUBTITLE_LANGS,
+    QUALITY_PRESETS,
+)
 from app.core.validation import extract_urls_from_text
 
 
@@ -31,16 +36,18 @@ class BatchAddDialog(QDialog):
         default_container: str,
         default_embed_subs: bool,
         default_keep_ext_subs: bool = False,
+        default_sub_langs: str = DEFAULT_SUBTITLE_LANGS,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Add Batch URLs")
-        self.resize(560, 420)
+        self.resize(560, 440)
         self._build_ui(
             default_output_dir,
             default_container,
             default_embed_subs,
             default_keep_ext_subs,
+            default_sub_langs,
         )
         self._connect_signals()
         self._refresh_url_count()
@@ -52,6 +59,7 @@ class BatchAddDialog(QDialog):
         default_container: str,
         default_embed_subs: bool,
         default_keep_ext_subs: bool,
+        default_sub_langs: str,
     ) -> None:
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -68,6 +76,7 @@ class BatchAddDialog(QDialog):
                 default_container,
                 default_embed_subs,
                 default_keep_ext_subs,
+                default_sub_langs,
             )
         )
         layout.addWidget(self.stack, 1)
@@ -111,6 +120,7 @@ class BatchAddDialog(QDialog):
         default_container: str,
         default_embed_subs: bool,
         default_keep_ext_subs: bool,
+        default_sub_langs: str,
     ) -> QWidget:
         page = QWidget()
         v = QVBoxLayout(page)
@@ -138,14 +148,29 @@ class BatchAddDialog(QDialog):
         sub_box.setContentsMargins(0, 0, 0, 0)
         sub_box.setSpacing(6)
         self.download_subs_chk = QCheckBox("Download available subtitles")
-        self.download_subs_chk.setChecked(default_embed_subs)
+        self.download_subs_chk.setChecked(True)
         self.embed_subs_chk = QCheckBox("Soft-embed subtitles into video")
         self.embed_subs_chk.setChecked(default_embed_subs)
-        self.keep_ext_subs_chk = QCheckBox("Keep external .vtt / .srt subtitle files")
+        self.keep_ext_subs_chk = QCheckBox("Keep external .vtt / .srt files after embedding")
         self.keep_ext_subs_chk.setChecked(default_keep_ext_subs)
+
+        langs_row = QHBoxLayout()
+        langs_row.setContentsMargins(0, 0, 0, 0)
+        langs_row.setSpacing(6)
+        langs_row.addWidget(QLabel("Languages:"))
+        self.sub_langs_edit = QLineEdit(default_sub_langs.strip() or DEFAULT_SUBTITLE_LANGS)
+        self.sub_langs_edit.setPlaceholderText(f"{DEFAULT_SUBTITLE_LANGS} (e.g. ja,en)")
+        langs_row.addWidget(self.sub_langs_edit, 1)
+
+        self.sub_mode_hint = QLabel("")
+        self.sub_mode_hint.setProperty("muted", True)
+        self.sub_mode_hint.setWordWrap(True)
+
         sub_box.addWidget(self.download_subs_chk)
         sub_box.addWidget(self.embed_subs_chk)
         sub_box.addWidget(self.keep_ext_subs_chk)
+        sub_box.addLayout(langs_row)
+        sub_box.addWidget(self.sub_mode_hint)
         form.addRow("Subtitles:", sub_box)
 
         self.container_combo = QComboBox()
@@ -172,6 +197,7 @@ class BatchAddDialog(QDialog):
         self.quality_combo.currentIndexChanged.connect(self._sync_option_states)
         self.download_subs_chk.toggled.connect(self._sync_option_states)
         self.embed_subs_chk.toggled.connect(self._sync_option_states)
+        self.keep_ext_subs_chk.toggled.connect(self._sync_option_states)
         self.browse_btn.clicked.connect(self._browse_folder)
         self.next_btn.clicked.connect(self._go_to_step2)
         self.back_btn.clicked.connect(self._go_to_step1)
@@ -217,10 +243,25 @@ class BatchAddDialog(QDialog):
         self.container_combo.setEnabled(not is_audio_only)
 
         dl_subs = self.download_subs_chk.isChecked()
+        self.sub_langs_edit.setEnabled(dl_subs)
         self.embed_subs_chk.setEnabled(dl_subs and not is_audio_only)
         self.keep_ext_subs_chk.setEnabled(
             dl_subs and not is_audio_only and self.embed_subs_chk.isChecked()
         )
+        if not dl_subs:
+            self.sub_mode_hint.setText("No subtitles will be downloaded.")
+        elif is_audio_only or not self.embed_subs_chk.isChecked():
+            self.sub_mode_hint.setText(
+                "External .vtt / .srt subtitle files will be saved to the output folder."
+            )
+        elif self.keep_ext_subs_chk.isChecked():
+            self.sub_mode_hint.setText(
+                "Subtitles will be soft-embedded and also saved as external .vtt / .srt files."
+            )
+        else:
+            self.sub_mode_hint.setText(
+                "Subtitles will be soft-embedded into the video (temp subtitle files removed)."
+            )
 
     def _browse_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(
@@ -245,10 +286,17 @@ class BatchAddDialog(QDialog):
         return self.download_subs_chk.isChecked()
 
     def embed_subtitles(self) -> bool:
-        return self.download_subs_chk.isChecked() and self.embed_subs_chk.isChecked()
+        return (
+            self.quality_preset() != "audio"
+            and self.download_subs_chk.isChecked()
+            and self.embed_subs_chk.isChecked()
+        )
 
     def keep_external_subtitles(self) -> bool:
         return self.embed_subtitles() and self.keep_ext_subs_chk.isChecked()
+
+    def subtitle_langs(self) -> str:
+        return self.sub_langs_edit.text().strip() or DEFAULT_SUBTITLE_LANGS
 
     def output_dir(self) -> str:
         return self.folder_edit.text().strip()

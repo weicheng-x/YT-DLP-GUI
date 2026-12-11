@@ -28,7 +28,27 @@ def test_app_config_default_output_dir_is_empty_and_resolves_dynamically(tmp_pat
         assert loaded.use_temp_dir is True
         assert Path(loaded.resolved_temp_dir()).name == "yt-dlp-gui"
         assert loaded.concurrent_fragments == 8
-        assert loaded.preferred_sub_langs == "en.*,en"
+        assert loaded.preferred_sub_langs == "all,-live_chat"
+
+
+def test_app_config_migrates_legacy_en_only_sub_langs_once(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps({"preferred_sub_langs": "en.*,en"}),
+        encoding="utf-8",
+    )
+    with patch.object(AppConfig, "config_file_path", return_value=cfg_path):
+        migrated = AppConfig.load()
+        assert migrated.preferred_sub_langs == "all,-live_chat"
+        assert migrated.config_version == 2
+
+    cfg_path.write_text(
+        json.dumps({"config_version": 2, "preferred_sub_langs": "en.*,en"}),
+        encoding="utf-8",
+    )
+    with patch.object(AppConfig, "config_file_path", return_value=cfg_path):
+        preserved = AppConfig.load()
+        assert preserved.preferred_sub_langs == "en.*,en"
 
 
 def test_app_config_handles_corrupted_json(tmp_path: Path) -> None:

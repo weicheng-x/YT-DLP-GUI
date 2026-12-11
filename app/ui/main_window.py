@@ -574,7 +574,11 @@ class MainWindow(QMainWindow):
             url=url,
             out_path=out_path,
             mode=mode,
-            auto_sub_fallback=(mode == "combined" and not is_analyzed and self.config.embed_subtitles),
+            auto_sub_fallback=(
+                mode == "combined"
+                and not is_analyzed
+                and (self.config.embed_subtitles or self.config.keep_external_subtitles)
+            ),
         )
         title = self.main_tab.title_edit.text().strip() or url
         fmt_summary = self._describe_main_format(mode)
@@ -626,6 +630,7 @@ class MainWindow(QMainWindow):
             default_container=self.config.default_container,
             default_embed_subs=self.config.embed_subtitles,
             default_keep_ext_subs=self.config.keep_external_subtitles,
+            default_sub_langs=self.config.preferred_sub_langs,
             parent=self,
         )
         if dlg.exec() != BatchAddDialog.DialogCode.Accepted:
@@ -646,6 +651,7 @@ class MainWindow(QMainWindow):
         dl_subs = dlg.download_subtitles()
         embed_subs = dlg.embed_subtitles()
         keep_ext_subs = dlg.keep_external_subtitles()
+        sub_langs = dlg.subtitle_langs()
 
         active_temp_dir = self._resolve_active_temp_dir()
         for url in dlg.selected_urls():
@@ -668,7 +674,7 @@ class MainWindow(QMainWindow):
                 container_format=container,
                 embed_subtitles=embed_subs,
                 keep_external_subtitles=keep_ext_subs,
-                preferred_sub_langs=self.config.preferred_sub_langs,
+                preferred_sub_langs=sub_langs,
                 auto_sub_fallback=dl_subs,
                 quality_preset=preset,
                 audio_quality_preset=audio_preset,
