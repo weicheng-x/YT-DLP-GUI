@@ -1,12 +1,14 @@
-$ErrorActionPreference = "Stop"
-Set-Location $PSScriptRoot
-
-$pyinstaller = Join-Path $PSScriptRoot ".venv\Scripts\pyinstaller.exe"
-if (-not (Test-Path $pyinstaller)) {
-    Write-Host "Installing PyInstaller into .venv..."
-    & (Join-Path $PSScriptRoot ".venv\Scripts\pip.exe") install pyinstaller
+$ErrorActionPreference = 'Stop'
+$python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+    throw 'Create .venv and install requirements.txt and requirements-dev.txt first. See README.md.'
 }
-
-& $pyinstaller --noconfirm --clean "yt-dlp-gui.spec"
-Write-Host ""
-Write-Host "Build complete:" (Join-Path $PSScriptRoot "dist\yt-dlp-gui.exe")
+Push-Location -LiteralPath $PSScriptRoot
+try {
+    & $python -m tools.build_release
+    if ($LASTEXITCODE -ne 0) {
+        throw "Release build failed with exit code $LASTEXITCODE."
+    }
+} finally {
+    Pop-Location
+}

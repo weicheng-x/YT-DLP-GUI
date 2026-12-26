@@ -1,827 +1,458 @@
-"""Main application window coordinating tabs, workers, and concurrent download queue."""
+"""Application shell and navigation. Work is owned by the source and queue controllers."""
 
 from __future__ import annotations
 
-import os
-import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
     QMainWindow,
-    QMenu,
     QMessageBox,
-    QTabWidget,
-    QToolButton,
+    QStackedWidget,
+    QTabBar,
+    QVBoxLayout,
+    QWidget,
 )
 
 from app import __version__
 from app.config import AppConfig, managed_bin_dir
-from app.core.command_builder import build_analyze_command
-from app.core.validation import (
-    validate_clip_time,
-    validate_proxy_url,
-    validate_rate_limit,
-    validate_url,
-)
+from app.core.planner import Tools
+from app.core.validation import validate_url
 from app.icons import app_icon
-from app.models import (
-    CapturedStream,
-    DownloadJob,
-    DownloadRequest,
-    FirefoxEnvStatus,
-    VideoInfo,
-)
+from app.models import DownloadJob, DownloadRequest, JobState
 from app.services.download_manager import DownloadManager
-from app.services.stream_sniffer import NativeFirefoxSniffWorker
-from app.services.workers import (
-    AnalyzeWorker,
-    FirefoxProbeWorker,
-    ThumbnailLoader,
-    UpdateWorker,
-)
-from app.ui.advance_tab import AdvanceTab
+from app.services.output import Conflict
+from app.services.workers import UpdateWorker
 from app.ui.batch_dialog import BatchAddDialog
+from app.ui.controls import PLAYER_HINT, label
+from app.ui.copy_dialog import CopyDialog
 from app.ui.downloads_tab import DownloadsTab
 from app.ui.main_tab import MainTab
 from app.ui.options_tab import OptionsTab
-from app.widgets.toast import ToastBanner
 
 
 class MainWindow(QMainWindow):
-    """Top-level window hosting Main, Downloads, Advance, and Options tabs."""
-
-    def __init__(self) -> None:
+    def __init__(self, config: AppConfig | None = None, *, probe: bool = True) -> None:
         super().__init__()
-        self.config = AppConfig.load()
+        self.config = config or AppConfig.load()
+        self._closing = False
+        self._update: UpdateWorker | None = None
+        self._seen: dict[str, JobState] = {}
+        self._save = QTimer(self)
+        self._save.setSingleShot(True)
+        self._save.setInterval(450)
+        self._save.timeout.connect(self._persist)
         self.download_manager = DownloadManager(self.config.max_concurrent_downloads, self)
-        self._analyze_worker: AnalyzeWorker | None = None
-        self._capture_worker: NativeFirefoxSniffWorker | None = None
-        self._firefox_probe: FirefoxProbeWorker | None = None
-        self._thumb_worker: ThumbnailLoader | None = None
-        self._update_worker: UpdateWorker | None = None
-        self._analyze_seq = 0
-        self._tracked_job_id: str | None = None
-        self._captured_stream: CapturedStream | None = None
-        self._last_clipboard_text = ""
-
-        self.setWindowTitle("yt-dlp-gui")
+        self.download_manager.on_conflict = self._conflict
+        self.setWindowTitle("yt-dlp GUI   ·   v" + __version__)
         self.setWindowIcon(app_icon())
-        self.resize(self.config.window_width, self.config.window_height)
         self.setMinimumSize(780, 500)
-
-        self._build_ui()
-        self._connect_signals()
-        self._apply_initial_state()
-
-    def _build_ui(self) -> None:
-        self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(False)
-
-        self.main_tab = MainTab(
-            default_output_dir=self.config.resolved_output_dir(),
-            default_container=self.config.default_container,
-            filename_template=self.config.filename_template,
+        screen = self.screen().availableGeometry()
+        self.resize(
+            min(screen.width(), self.config.window_width),
+            min(screen.height() - 40, self.config.window_height),
         )
-        self.downloads_tab = DownloadsTab(self.config.max_concurrent_downloads)
-        self.advance_tab = AdvanceTab(self.config)
-        self.options_tab = OptionsTab(self.config)
-
-        self.tabs.addTab(self.main_tab, "Main")
-        self._downloads_tab_idx = self.tabs.addTab(self.downloads_tab, "Downloads")
-        self.tabs.addTab(self.advance_tab, "Advance")
-        self.tabs.addTab(self.options_tab, "Options")
-
-        self.tabs.setCornerWidget(self._build_quick_menu(), Qt.Corner.TopRightCorner)
-        self.setCentralWidget(self.tabs)
-
-        self._toast = ToastBanner(self)
-        self._toast.action_clicked.connect(lambda: self.tabs.setCurrentWidget(self.downloads_tab))
-
-    def _build_quick_menu(self) -> QToolButton:
-        quick_btn = QToolButton()
-        quick_btn.setText("▾")
-        quick_btn.setToolTip("Quick Menu")
-        quick_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        quick_btn.setStyleSheet(
-            "QToolButton { background: transparent; border: none; color: #CCCCCC; "
-            "padding: 4px 10px; font-size: 14px; }"
-            "QToolButton:hover { background: #2D2D30; color: #FFFFFF; }"
-            "QToolButton::menu-indicator { image: none; }"
-        )
-        menu = QMenu(quick_btn)
-        menu.setStyleSheet(
-            "QMenu { background: #252526; color: #E6E6E6; border: 1px solid #454545; }"
-            "QMenu::item:selected { background: #094771; }"
-        )
-        self._act_top = QAction("Always on Top", self, checkable=True)
-        self._act_top.setChecked(self.config.always_on_top)
-        self._act_top.toggled.connect(self._set_always_on_top)
-
-        act_open_dir = QAction("Open Default Download Folder", self)
-        act_open_dir.triggered.connect(self._open_default_folder)
-        act_update = QAction("Update yt-dlp", self)
-        act_update.triggered.connect(self._start_update_ytdlp)
-        act_about = QAction("About YT-DLP-GUI", self)
-        act_about.triggered.connect(self._show_about)
-
-        menu.addAction(self._act_top)
-        menu.addAction(act_open_dir)
-        menu.addSeparator()
-        menu.addAction(act_update)
-        menu.addAction(act_about)
-        quick_btn.setMenu(menu)
-        return quick_btn
-
-    def _connect_signals(self) -> None:
-        self.main_tab.analyze_requested.connect(self._start_analyze)
-        self.main_tab.cancel_analyze_requested.connect(self._cancel_analyze)
-        self.main_tab.sniff_requested.connect(self._start_browser_capture)
-        self.main_tab.cancel_sniff_requested.connect(self._cancel_browser_capture)
-        self.main_tab.captured_headers_cleared.connect(self._clear_captured_stream)
-        self.main_tab.mimic_firefox_toggled.connect(self._on_mimic_from_main)
-        self.main_tab.download_requested.connect(lambda mode: self._enqueue_from_main(mode, switch_focus=False, track_main=True))
-        self.main_tab.queue_requested.connect(lambda mode: self._enqueue_from_main(mode, switch_focus=False, track_main=False))
-        self.main_tab.clipboard_monitor_toggled.connect(self._on_monitor_from_main)
-
-        self.downloads_tab.batch_add_requested.connect(self._open_batch_dialog)
-        self.downloads_tab.max_concurrent_changed.connect(self._on_max_concurrent_changed)
-        self.downloads_tab.cancel_job_requested.connect(self.download_manager.cancel_job)
-        self.downloads_tab.retry_job_requested.connect(self._retry_job)
-        self.downloads_tab.remove_job_requested.connect(self.download_manager.remove_job)
-        self.downloads_tab.open_folder_requested.connect(self._open_job_folder)
-        self.downloads_tab.cancel_all_requested.connect(self.download_manager.cancel_all)
-        self.downloads_tab.retry_failed_requested.connect(self._retry_failed_jobs)
-        self.downloads_tab.clear_done_requested.connect(self.download_manager.clear_finished)
-
-        self.download_manager.job_added.connect(self.downloads_tab.add_job)
-        self.download_manager.job_updated.connect(self._on_job_updated)
-        self.download_manager.job_removed.connect(self.downloads_tab.remove_job)
-        self.download_manager.active_count_changed.connect(self._update_downloads_tab_title)
-        self.download_manager.log_line.connect(self.options_tab.append_log)
-
-        self.advance_tab.container_changed.connect(self._on_container_changed_from_advance)
-        self.advance_tab.settings_changed.connect(self._persist_settings)
-        self.advance_tab.mimic_firefox_toggled.connect(self._on_mimic_from_advance)
-        self.advance_tab.recheck_firefox_requested.connect(self._refresh_firefox_status)
-
-        self.options_tab.settings_changed.connect(self._on_options_changed)
-        self.options_tab.detect_btn.clicked.connect(self._refresh_firefox_status)
-        self.options_tab.update_ytdlp_requested.connect(self._start_update_ytdlp)
-        self.options_tab.always_on_top_toggled.connect(self._set_always_on_top)
-        self.options_tab.clipboard_monitor_toggled.connect(self._on_monitor_from_options)
-        self.options_tab.default_container_changed.connect(self._on_container_changed_from_options)
-
-        QApplication.clipboard().dataChanged.connect(self._on_clipboard_changed)
-
-    def _apply_initial_state(self) -> None:
-        self.main_tab.set_clipboard_monitor_state(self.config.monitor_clipboard)
-        self.main_tab.set_mimic_firefox_state(self.config.mimic_firefox)
+        self._build()
+        self._connect()
         if self.config.always_on_top:
-            self._set_always_on_top(True)
-        self._last_clipboard_text = (QApplication.clipboard().text() or "").strip()
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        if probe:
+            self.options_tab.refresh_detected_tools()
+        self.main_tab.url.setFocus()
 
-        if not self.config.resolved_ytdlp():
-            self.main_tab.set_status_text("yt-dlp not found")
-            self.options_tab.append_log(
-                "Warning: yt-dlp executable not detected. Configure its path in the Options tab."
-            )
-        self._refresh_firefox_status()
-
-    # --- Settings sync ---
-
-    def _persist_settings(self) -> None:
-        self.advance_tab.save_to_config(self.config)
-        self.options_tab.save_to_config(self.config)
-        self.config.max_concurrent_downloads = self.downloads_tab.max_spin.value()
-        self.config.save()
-
-    def _on_options_changed(self) -> None:
-        self._persist_settings()
-        self.main_tab.set_default_output(
-            self.config.resolved_output_dir(),
-            self.config.default_container,
-            self.config.filename_template,
+    def _build(self) -> None:
+        root = QWidget()
+        root.setObjectName("root")
+        vertical = QVBoxLayout(root)
+        vertical.setContentsMargins(0, 0, 0, 0)
+        vertical.setSpacing(0)
+        bar = QFrame()
+        bar.setObjectName("bar")
+        top = QHBoxLayout(bar)
+        top.setContentsMargins(17, 0, 12, 0)
+        top.setSpacing(9)
+        badge = label()
+        badge.setPixmap(app_icon().pixmap(30, 30))
+        top.addWidget(badge)
+        top.addWidget(label("yt-dlp GUI", "brand"))
+        top.addSpacing(7)
+        self.tabs = QTabBar()
+        self.tabs.setObjectName("nav")
+        self.tabs.setDrawBase(False)
+        self.tabs.setExpanding(False)
+        for name in ("New download", "Downloads", "Settings"):
+            self.tabs.addTab(name)
+        top.addWidget(self.tabs)
+        top.addStretch(1)
+        vertical.addWidget(bar)
+        self.pages = QStackedWidget()
+        self.main_tab = MainTab(self.config)
+        self.downloads_tab = DownloadsTab(self.download_manager)
+        self.options_tab = OptionsTab(self.config)
+        for page in (self.main_tab, self.downloads_tab, self.options_tab):
+            self.pages.addWidget(page)
+        vertical.addWidget(self.pages, 1)
+        self.setCentralWidget(root)
+        self.tabs.currentChanged.connect(self.pages.setCurrentIndex)
+        for i in range(3):
+            QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self, lambda n=i: self.tabs.setCurrentIndex(n))
+        QShortcut(QKeySequence("Ctrl+L"), self, self._go_new)
+        QShortcut(QKeySequence("Ctrl+Return"), self, self._shortcut_submit)
+        QShortcut(QKeySequence("Ctrl+Enter"), self, self._shortcut_submit)
+        QShortcut(
+            QKeySequence("Ctrl+Shift+V"), self, lambda: self._batch(QApplication.clipboard().text())
         )
 
-    def _on_max_concurrent_changed(self, value: int) -> None:
-        self.download_manager.set_max_concurrent(value)
-        self._persist_settings()
+    def _connect(self) -> None:
+        main = self.main_tab
+        main.download_requested.connect(self._download)
+        main.batch_requested.connect(self._batch)
+        main.downloads_requested.connect(lambda: self.tabs.setCurrentIndex(1))
+        main.setup_requested.connect(lambda: self._settings("Firefox"))
+        main.tools_requested.connect(lambda: self._settings("Tools"))
+        main.settings_changed.connect(self._save.start)
+        self.downloads_tab.action.connect(self._action)
+        self.downloads_tab.new_download.connect(self._go_new)
+        self.options_tab.settings_changed.connect(self._setting)
+        self.options_tab.update_ytdlp_requested.connect(self._update_tool)
+        self.options_tab.tools_checked.connect(self._preflight_result)
+        self.download_manager.log_line.connect(self.options_tab.append_log)
+        self.download_manager.job_updated.connect(self._job_updated)
+        self.download_manager.job_removed.connect(lambda key: self._seen.pop(key, None))
+        self.download_manager.active_count_changed.connect(self._counts)
+        QApplication.clipboard().dataChanged.connect(self._clipboard_changed)
 
-    def _on_monitor_from_main(self, enabled: bool) -> None:
-        self.options_tab.set_clipboard_monitor_state(enabled)
-        self._persist_settings()
+    def _settings(self, name: str) -> None:
+        self.tabs.setCurrentIndex(2)
+        self.options_tab.open_page(name)
 
-    def _on_monitor_from_options(self, enabled: bool) -> None:
-        self.main_tab.set_clipboard_monitor_state(enabled)
-        self._persist_settings()
+    def _go_new(self) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.main_tab.url.setFocus()
+        self.main_tab.url.selectAll()
 
-    def _on_mimic_from_main(self, enabled: bool) -> None:
-        self.advance_tab.set_mimic_firefox_state(enabled)
-        self._persist_settings()
-        self._refresh_firefox_status()
+    def _shortcut_submit(self) -> None:
+        if self.tabs.currentIndex() == 0 and self.main_tab.editor.submit.isEnabled():
+            self._download()
 
-    def _on_mimic_from_advance(self, enabled: bool) -> None:
-        self.main_tab.set_mimic_firefox_state(enabled)
-        self._persist_settings()
-        self._refresh_firefox_status()
-
-    def _refresh_firefox_status(self) -> None:
-        if self._firefox_probe and self._firefox_probe.isRunning():
-            return
-        self._firefox_probe = FirefoxProbeWorker(self.config.resolved_ytdlp(), self)
-        self._firefox_probe.probed.connect(self._on_firefox_probed)
-        self._firefox_probe.start()
-
-    def _on_firefox_probed(self, status: FirefoxEnvStatus) -> None:
-        self._firefox_probe = None
-        self.main_tab.set_firefox_env_status(status)
-        self.advance_tab.set_firefox_env_status(status)
-
-    def _on_container_changed_from_advance(self, container: str) -> None:
-        self.options_tab.set_default_container(container)
-        self.main_tab.update_container_extension(container)
-        self._persist_settings()
-
-    def _on_container_changed_from_options(self, container: str) -> None:
-        self.advance_tab.set_container(container)
-        self.main_tab.update_container_extension(container)
-        self._persist_settings()
-
-    def _set_always_on_top(self, enabled: bool) -> None:
-        self._act_top.blockSignals(True)
-        self._act_top.setChecked(enabled)
-        self._act_top.blockSignals(False)
-        self.options_tab.always_on_top_chk.blockSignals(True)
-        self.options_tab.always_on_top_chk.setChecked(enabled)
-        self.options_tab.always_on_top_chk.blockSignals(False)
-
-        was_visible = self.isVisible()
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
-        if was_visible:
+    def _setting(self, key: str) -> None:
+        if key == "always_on_top":
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.config.always_on_top)
             self.show()
-        self._persist_settings()
+        elif key == "max_concurrent_downloads":
+            self.download_manager.set_max_concurrent(self.config.max_concurrent_downloads)
+        elif key == "monitor_clipboard" and not self.config.monitor_clipboard:
+            self.main_tab.offer_clipboard("")
+        self.main_tab.editor.apply_default(key)
+        self._save.start()
 
-    # --- Clipboard monitor ---
+    def _persist(self) -> None:
+        if not self.config.save():
+            self.options_tab.status.setText(
+                "Could not save settings. Check the configuration folder permissions."
+            )
+            self.main_tab.footer.setText("Settings could not be saved.")
 
-    def _on_clipboard_changed(self) -> None:
-        if not self.config.monitor_clipboard:
+    def _clipboard_changed(self) -> None:
+        if not self.config.monitor_clipboard or self._closing:
             return
-        text = (QApplication.clipboard().text() or "").strip()
-        if not text or text == self._last_clipboard_text:
-            return
-        self._last_clipboard_text = text
+        main = self.main_tab
         try:
-            valid_url = validate_url(text)
+            link = validate_url(QApplication.clipboard().text())
         except ValueError:
+            main.offer_clipboard("")
             return
-        self.main_tab.set_url(valid_url)
-        self.tabs.setCurrentWidget(self.main_tab)
-        if self.config.auto_analyze_clipboard and not self._analyze_worker:
-            self._start_analyze(valid_url)
-
-    # --- Analyze flow ---
-
-    def _start_analyze(self, raw_url: str) -> None:
-        self._persist_settings()
-        try:
-            url = validate_url(raw_url)
-            validate_proxy_url(self.config.proxy)
-        except ValueError as exc:
-            QMessageBox.warning(self, "Invalid Input", str(exc))
-            return
-
-        ytdlp_exe = self.config.resolved_ytdlp()
-        if not ytdlp_exe:
-            QMessageBox.warning(
-                self,
-                "yt-dlp Not Found",
-                "Could not locate yt-dlp. Please install yt-dlp or set its path in the Options tab.",
-            )
-            self.tabs.setCurrentWidget(self.options_tab)
-            return
-
-        self._analyze_seq += 1
-        self.main_tab.set_analyzing(True)
-        self.main_tab.clear_thumbnail()
-
-        captured = self._captured_stream
-        use_captured = captured is not None and captured.stream_url.strip() == url
-        cmd = build_analyze_command(
-            ytdlp_exe=ytdlp_exe,
-            url=url,
-            cookie_mode=self.config.cookie_mode,
-            cookie_browser=self.config.cookie_browser,
-            cookie_browser_profile=self.config.cookie_browser_profile,
-            cookie_file=self.config.cookie_file,
-            proxy=self.config.proxy,
-            force_ipv4=self.config.force_ipv4,
-            extra_args=self.config.extra_args,
-            mimic_firefox=self.config.mimic_firefox,
-            custom_referer=captured.referer if (use_captured and captured) else "",
-            custom_user_agent=captured.user_agent if (use_captured and captured) else "",
-            custom_cookie_header=captured.cookie if (use_captured and captured) else "",
-        )
-        self._analyze_worker = AnalyzeWorker(cmd, url, self)
-        self._analyze_worker.log_line.connect(self.options_tab.append_log)
-        self._analyze_worker.finished_analyze.connect(self._on_analyze_finished)
-        self._analyze_worker.failed.connect(self._on_analyze_failed)
-        self._analyze_worker.start()
-
-    def _cancel_analyze(self) -> None:
-        if self._analyze_worker:
-            self._analyze_worker.cancel()
-
-    def _on_analyze_finished(self, info: VideoInfo) -> None:
-        self._analyze_worker = None
-        self.main_tab.set_analyzing(False)
-        self.main_tab.set_video_info(info, auto_select_sub=self.config.embed_subtitles)
-        self.main_tab.set_status_text("Ready")
-
-        if info.thumbnail_url:
-            seq = self._analyze_seq
-            self._thumb_worker = ThumbnailLoader(seq, info.thumbnail_url, self)
-            self._thumb_worker.loaded.connect(self._on_thumbnail_loaded)
-            self._thumb_worker.start()
-
-    def _on_thumbnail_loaded(self, request_id: int, data: bytes) -> None:
-        if request_id == self._analyze_seq:
-            self.main_tab.set_thumbnail_bytes(data)
-
-    def _on_analyze_failed(self, error_msg: str) -> None:
-        self._analyze_worker = None
-        self.main_tab.set_analyzing(False)
-        if "cancelled" in error_msg.lower():
-            self.main_tab.set_status_text("Cancelled")
+        if (
+            self.config.auto_analyze_clipboard
+            and not main.url.text().strip()
+            and not main.source.busy
+            and not QApplication.activeModalWidget()
+            and self.tabs.currentIndex() == 0
+        ):
+            main.url.setText(link)
+            main.source.analyze()
         else:
-            self.main_tab.set_status_text("Error")
-            QMessageBox.critical(self, "Analyze Failed", error_msg)
+            main.offer_clipboard(link)
 
-    # --- Stream Sniffer (Native Firefox Private Window + Companion Extension) ---
+    def _preflight_result(self, results: dict[str, tuple[str, str]]) -> None:
+        missing = [name for name in ("ytdlp", "ffmpeg", "ffprobe") if not results[name][1]]
+        if (
+            not missing
+            and not self.main_tab.source.page
+            and not self.download_manager.has_active_jobs()
+        ):
+            self.main_tab.tools.hide()
+            self.main_tab.footer.setText("Enter to analyze   ·   Ctrl+Enter to download")
+        if missing and not self.main_tab.source.page:
+            self.main_tab.footer.setText("Check " + ", ".join(missing) + " in Settings → Tools.")
+            self.main_tab.tools.setVisible(True)
+        self.options_tab.append_log(
+            "Tool check complete." if not missing else "Check tools in Settings · " + ", ".join(missing)
+        )
 
-    def _start_browser_capture(self, raw_url: str) -> None:
-        self._persist_settings()
-        try:
-            url = validate_url(raw_url)
-        except ValueError as exc:
-            QMessageBox.warning(self, "Invalid Input", str(exc))
+    def _download(self) -> None:
+        main = self.main_tab
+        if main.source.busy or self._closing:
             return
-
-        self._cancel_browser_capture()
-        self.main_tab.set_sniffing(True)
-        self.main_tab.set_status_text("Opening Firefox Private Window...")
-
-        self._capture_worker = NativeFirefoxSniffWorker(url=url, parent=self)
-        self._capture_worker.status_changed.connect(self.main_tab.set_status_text)
-        self._capture_worker.log_line.connect(self.options_tab.append_log)
-        self._capture_worker.stream_captured.connect(self._on_stream_captured)
-        self._capture_worker.timed_out.connect(self._on_capture_timed_out)
-        self._capture_worker.failed.connect(self._on_capture_failed)
-        self._capture_worker.cancelled.connect(self._on_capture_cancelled)
-        self._capture_worker.start()
-
-    def _cancel_browser_capture(self) -> None:
-        if self._capture_worker and self._capture_worker.isRunning():
-            self._capture_worker.cancel()
-
-    def _clear_captured_stream(self) -> None:
-        self._captured_stream = None
-
-    def _on_stream_captured(self, stream: CapturedStream) -> None:
-        self._capture_worker = None
-        self._captured_stream = stream
-        self.main_tab.set_sniffing(False)
-        self.main_tab.apply_captured_stream(stream)
-        self.main_tab.set_status_text("Stream captured")
-        self._start_analyze(stream.stream_url)
-
-    def _on_capture_timed_out(self, timeout_secs: int) -> None:
-        self._capture_worker = None
-        self.main_tab.set_sniffing(False)
-        self.main_tab.set_status_text("Timed out")
-        QMessageBox.information(
-            self,
-            "Stream Sniffing Timed Out",
-            f"No video stream activity was detected within {timeout_secs} seconds, "
-            "so the local listener has stopped.\n\n"
-            "Make sure the YT-DLP-GUI Stream Sniffer Firefox extension is loaded and "
-            "enabled for Private Windows (about:addons -> Run in Private Windows: Allow).",
-        )
-
-    def _on_capture_failed(self, error_msg: str) -> None:
-        self._capture_worker = None
-        self.main_tab.set_sniffing(False)
-        self.main_tab.set_status_text("Error")
-        QMessageBox.critical(self, "Stream Sniffing Failed", error_msg)
-
-    def _on_capture_cancelled(self) -> None:
-        self._capture_worker = None
-        self.main_tab.set_sniffing(False)
-        self.main_tab.set_status_text("Cancelled")
-
-    # --- Download & Queue flow ---
-
-    def _validate_advance_fields(self) -> None:
-        validate_proxy_url(self.config.proxy)
-        validate_rate_limit(self.config.rate_limit)
-        if self.advance_tab.clip_enabled_chk.isChecked():
-            validate_clip_time(self.advance_tab.clip_start_edit.text())
-            validate_clip_time(self.advance_tab.clip_end_edit.text())
-
-    def _confirm_ffmpeg_if_needed(self, needs_ffmpeg: bool, ffmpeg_exe: str) -> bool:
-        if not needs_ffmpeg or ffmpeg_exe:
-            return True
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("ffmpeg Not Found")
-        box.setText(
-            "ffmpeg was not detected. Merging video+audio or embedding subtitles/metadata "
-            "requires ffmpeg.\n\nDo you want to continue anyway or configure ffmpeg in Options?"
-        )
-        cont_btn = box.addButton("Continue Anyway", QMessageBox.ButtonRole.AcceptRole)
-        opt_btn = box.addButton("Open Options", QMessageBox.ButtonRole.ActionRole)
-        box.addButton(QMessageBox.StandardButton.Cancel)
-        box.exec()
-        if box.clickedButton() == opt_btn:
-            self.tabs.setCurrentWidget(self.options_tab)
-            return False
-        return box.clickedButton() == cont_btn
-
-    def _resolve_active_temp_dir(self) -> str:
-        if not self.config.use_temp_dir:
-            return ""
-        temp_dir = self.config.resolved_temp_dir()
         try:
-            Path(temp_dir).mkdir(parents=True, exist_ok=True)
-            return temp_dir
-        except OSError:
-            return ""
-
-    def _build_request(
-        self,
-        url: str,
-        out_path: str,
-        mode: str = "combined",
-        quality_preset: str = "best",
-        auto_sub_fallback: bool = False,
-        embed_subtitles_override: bool | None = None,
-    ) -> DownloadRequest:
-        vf = self.main_tab.selected_video_format() if mode in ("combined", "video") else None
-        af = self.main_tab.selected_audio_format() if mode in ("combined", "audio") else None
-        sf = self.main_tab.selected_subtitle_format() if mode in ("combined", "subtitle") else None
-        aria2c_exe = self.config.resolved_aria2c()
-        use_aria2c = self.config.use_aria2c and bool(aria2c_exe)
-        embed_subs = (
-            self.config.embed_subtitles
-            if embed_subtitles_override is None
-            else embed_subtitles_override
-        )
-        captured = self._captured_stream
-        use_captured = captured is not None and captured.stream_url.strip() == url.strip()
-        return DownloadRequest(
-            url=url,
-            output_path=out_path,
-            mode=mode,
-            video_format_id=vf.format_id if vf else None,
-            audio_format_id=af.format_id if af else None,
-            subtitle=sf,
-            download_thumbnail=self.main_tab.dl_thumb_chk.isChecked(),
-            cookie_mode=self.config.cookie_mode,
-            cookie_browser=self.config.cookie_browser,
-            cookie_browser_profile=self.config.cookie_browser_profile,
-            cookie_file=self.config.cookie_file,
-            mimic_firefox=self.config.mimic_firefox,
-            custom_referer=captured.referer if (use_captured and captured) else "",
-            custom_user_agent=captured.user_agent if (use_captured and captured) else "",
-            custom_cookie_header=captured.cookie if (use_captured and captured) else "",
-            proxy=self.config.proxy,
-            force_ipv4=self.config.force_ipv4,
-            rate_limit=self.config.rate_limit,
-            use_aria2c=use_aria2c,
-            aria2c_connections=self.config.aria2c_connections,
-            concurrent_fragments=self.config.concurrent_fragments,
-            temp_dir=self._resolve_active_temp_dir(),
-            container_format=self.config.default_container,
-            embed_subtitles=embed_subs,
-            keep_external_subtitles=self.config.keep_external_subtitles,
-            preferred_sub_langs=self.config.preferred_sub_langs,
-            auto_sub_fallback=auto_sub_fallback,
-            quality_preset=quality_preset,
-            filename_template=self.config.filename_template,
-            fast_postprocess=self.config.fast_postprocess,
-            embed_thumbnail=self.config.embed_thumbnail,
-            embed_metadata=self.config.embed_metadata,
-            embed_chapters=self.config.embed_chapters,
-            split_chapters=self.config.split_chapters,
-            force_overwrite=self.config.force_overwrite,
-            sponsorblock_remove=self.config.sponsorblock_remove,
-            clip_enabled=self.advance_tab.clip_enabled_chk.isChecked(),
-            clip_start=self.advance_tab.clip_start_edit.text().strip(),
-            clip_end=self.advance_tab.clip_end_edit.text().strip(),
-            force_keyframes=self.advance_tab.force_keyframes_chk.isChecked(),
-            extra_args=self.config.extra_args,
-        )
-
-    def _enqueue_from_main(self, mode: str, switch_focus: bool, track_main: bool) -> None:
-        self._persist_settings()
-        try:
-            url = validate_url(self.main_tab.current_url())
-            self._validate_advance_fields()
-        except ValueError as exc:
-            QMessageBox.warning(self, "Invalid Input", str(exc))
-            return
-
-        ytdlp_exe = self.config.resolved_ytdlp()
-        if not ytdlp_exe:
-            QMessageBox.warning(
-                self,
-                "yt-dlp Not Found",
-                "Could not locate yt-dlp. Please set its path in the Options tab.",
+            req = main.editor.request(main.source.page)
+            info = main.source.info
+            title = (
+                Path(req.output_path).name
+                if req.title_hint and not req.is_folder and req.container_format != "auto"
+                else (info.title if info else req.title_hint)
             )
-            self.tabs.setCurrentWidget(self.options_tab)
+            self.download_manager.submit(req, title, Tools.resolve(self.config))
+        except ValueError as exc:
+            main.editor.show_error(str(exc))
+            main.tools.show()
             return
-
-        sf = self.main_tab.selected_subtitle_format()
-        if mode == "subtitle" and sf is None:
-            QMessageBox.information(self, "No Subtitle Selected", "Select a subtitle language first.")
-            return
-
-        out_path = self.main_tab.current_output_path()
-        target_dir = Path(out_path) if (Path(out_path).is_dir() or not Path(out_path).suffix) else Path(out_path).parent
-        try:
-            target_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            QMessageBox.critical(self, "Output Folder Error", f"Cannot create '{target_dir}':\n{exc}")
-            return
-
-        ffmpeg_exe = self.config.resolved_ffmpeg()
-        aria2c_exe = self.config.resolved_aria2c()
-        needs_ffmpeg = mode == "combined" and (
-            self.main_tab.selected_video_format() is not None
-            or self.config.embed_subtitles
-            or (
-                not self.config.fast_postprocess
-                and (self.config.embed_thumbnail or self.config.embed_metadata)
+        self.options_tab.append_log("Added a download.")
+        if req.captured:
+            main.clear_source()
+        else:
+            main.editor.advanced.extra.setText(
+                "" if self.config.review_imported_args else self.config.extra_args
             )
-        )
-        if not self._confirm_ffmpeg_if_needed(needs_ffmpeg, ffmpeg_exe):
-            return
+            main.editor.advanced.allow_format = False
+            main.editor.refresh_preview()
+        main.footer.setText("Added to Downloads. Paste another link to continue.")
+        main.url.setFocus()
+        main.url.selectAll()
 
-        is_analyzed = self.main_tab.current_info() is not None
-        req = self._build_request(
-            url=url,
-            out_path=out_path,
-            mode=mode,
-            auto_sub_fallback=(
-                mode == "combined"
-                and not is_analyzed
-                and (self.config.embed_subtitles or self.config.keep_external_subtitles)
+    def _batch(self, initial: str = "") -> None:
+        dialog = BatchAddDialog(self.config, initial, self)
+        dialog.settings_changed.connect(lambda: self._setting("extra_args"))
+        if dialog.exec():
+            tools = Tools.resolve(self.config)
+            for req in dialog.requests:
+                self.download_manager.submit(req, "", tools)
+            self.tabs.setCurrentIndex(1)
+        dialog.deleteLater()
+
+    def _counts(self, active: int, queued: int) -> None:
+        total = active + queued
+        self.tabs.setTabText(1, f"Downloads  ({total})" if total else "Downloads")
+        if total:
+            self.main_tab.footer.setText(f"{active} active   ·   {queued} queued")
+
+    def _job_updated(self, job: DownloadJob) -> None:
+        if self._seen.get(job.job_id) == job.status:
+            return
+        self._seen[job.job_id] = job.status
+        if job.status.terminal:
+            text = job.status.value
+            if job.error_message:
+                text += "  ·  " + job.error_message
+            self.options_tab.append_log(f"{job.job_id}  ·  " + text)
+            self.main_tab.footer.setText(text)
+
+    def _action(self, key: str, action: str) -> None:
+        manager = self.download_manager
+        job = manager.get_job(key)
+        if action == "copy":
+            self._copy_dialog(job)
+        elif action == "retry_failed":
+            manager.retry_failed(Tools.resolve(self.config))
+        elif action == "cancel_all":
+            if (
+                QMessageBox.question(self, "Cancel downloads", "Cancel every running and queued job?")
+                == QMessageBox.StandardButton.Yes
+            ):
+                manager.cancel_all()
+        elif not job:
+            return
+        elif action == "remove":
+            manager.remove_job(key)
+        elif action == "cancel":
+            manager.cancel_job(key)
+        elif action == "capture":
+            self._go_new()
+            self.main_tab.url.setText(job.request.source_page)
+            self.main_tab.source.sniff()
+        elif action in ("retry", "folder_retry"):
+            folder = ""
+            if action == "folder_retry":
+                folder = QFileDialog.getExistingDirectory(
+                    self, "Choose a new destination", self.config.resolved_output_dir()
+                )
+                if not folder:
+                    return
+            manager.retry(key, Tools.resolve(self.config), folder)
+        elif action in ("folder", "recover"):
+            path = Path(job.final_output_path or job.request.output_path)
+            folder_path = (
+                Path(job.recovery_dir)
+                if action == "recover"
+                else path
+                if not job.final_output_path and job.request.is_folder
+                else path.parent
+            )
+            if not folder_path.is_dir() or not QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(folder_path.absolute()))
+            ):
+                QMessageBox.warning(
+                    self,
+                    "Folder unavailable",
+                    "The folder is unavailable. Check the path or reconnect the drive.",
+                )
+        elif action == "details":
+            self._details(job)
+
+    def _details(self, job: DownloadJob) -> None:
+        dlg = QMessageBox(self)
+        dlg.setWindowTitle("Download details")
+        dlg.setTextFormat(Qt.TextFormat.PlainText)
+        dlg.setText(job.title)
+        details = [job.format_summary, job.status.value, job.error_message, *job.artifacts]
+        if job.status == JobState.DONE and job.request.captions == "windows":
+            details.append(PLAYER_HINT)
+        if job.recovery_dir:
+            details.append("Recovery files in " + job.recovery_dir)
+        dlg.setInformativeText("\n\n".join(t for t in details if t))
+        dlg.setStandardButtons(QMessageBox.StandardButton.Close)
+        options: dict[QAbstractButton, str] = {}
+        for available, text, action in (
+            (bool(job.final_output_path), "Open folder", "folder"),
+            (
+                bool(job.final_output_path and job.request.target_mode in ("combined", "video")),
+                "Save Windows copy…",
+                "copy",
             ),
-        )
-        title = self.main_tab.title_edit.text().strip() or url
-        fmt_summary = self._describe_main_format(mode)
-        job = self.download_manager.enqueue(
-            req,
-            title=title,
-            format_summary=fmt_summary,
-            ytdlp_exe=ytdlp_exe,
-            ffmpeg_exe=ffmpeg_exe,
-            aria2c_exe=aria2c_exe,
-        )
-        if track_main:
-            self._tracked_job_id = job.job_id
-            self.main_tab.update_from_job(job)
-            toast_msg = "Download started — you can paste another URL now."
-        else:
-            self.main_tab.set_status_text("Added to Downloads")
-            toast_msg = "Added to queue — you can paste another URL now."
-        if switch_focus:
-            self.tabs.setCurrentWidget(self.downloads_tab)
-        else:
-            self.main_tab.url_edit.selectAll()
-            self._toast.show_toast(toast_msg, action_text="View Queue", duration_ms=4000)
+            (bool(job.recovery_dir), "Recovery files", "recover"),
+            (
+                job.status == JobState.FAILED and not job.request.captured,
+                "Choose folder and retry…",
+                "folder_retry",
+            ),
+        ):
+            if available:
+                options[dlg.addButton(text, QMessageBox.ButtonRole.ActionRole)] = action
+        dlg.exec()
+        choice = options.get(dlg.clickedButton())
+        dlg.deleteLater()
+        if choice:
+            self._action(job.job_id, choice)
 
-    def _describe_main_format(self, mode: str) -> str:
-        if mode == "subtitle":
-            sf = self.main_tab.selected_subtitle_format()
-            return f"Sub ({sf.lang})" if sf else "Subtitle"
-        if mode == "audio":
-            af = self.main_tab.selected_audio_format()
-            return f"Audio ({af.ext})" if af else "Audio"
-        if mode == "video":
-            vf = self.main_tab.selected_video_format()
-            return f"Video ({vf.resolution})" if vf else "Video"
-        vf = self.main_tab.selected_video_format()
-        res = vf.resolution if vf else "Best"
-        return f"{res} ({self.config.default_container})"
-
-    def _open_batch_dialog(self) -> None:
-        self._persist_settings()
-        ytdlp_exe = self.config.resolved_ytdlp()
-        if not ytdlp_exe:
-            QMessageBox.warning(self, "yt-dlp Not Found", "Configure yt-dlp in Options first.")
-            self.tabs.setCurrentWidget(self.options_tab)
-            return
-
-        dlg = BatchAddDialog(
-            default_output_dir=self.config.resolved_output_dir(),
-            default_container=self.config.default_container,
-            default_embed_subs=self.config.embed_subtitles,
-            default_keep_ext_subs=self.config.keep_external_subtitles,
-            default_sub_langs=self.config.preferred_sub_langs,
-            parent=self,
-        )
-        if dlg.exec() != BatchAddDialog.DialogCode.Accepted:
-            return
-
-        out_dir = Path(dlg.output_dir() or self.config.resolved_output_dir())
-        try:
-            out_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            QMessageBox.critical(self, "Output Folder Error", f"Cannot create '{out_dir}':\n{exc}")
-            return
-
-        ffmpeg_exe = self.config.resolved_ffmpeg()
-        aria2c_exe = self.config.resolved_aria2c()
-        preset = dlg.quality_preset()
-        audio_preset = dlg.audio_quality_preset()
-        container = dlg.container()
-        dl_subs = dlg.download_subtitles()
-        embed_subs = dlg.embed_subtitles()
-        keep_ext_subs = dlg.keep_external_subtitles()
-        sub_langs = dlg.subtitle_langs()
-
-        active_temp_dir = self._resolve_active_temp_dir()
-        for url in dlg.selected_urls():
-            req = DownloadRequest(
-                url=url,
-                output_path=str(out_dir),
-                mode="combined",
-                cookie_mode=self.config.cookie_mode,
-                cookie_browser=self.config.cookie_browser,
-                cookie_browser_profile=self.config.cookie_browser_profile,
-                cookie_file=self.config.cookie_file,
-                mimic_firefox=self.config.mimic_firefox,
-                proxy=self.config.proxy,
-                force_ipv4=self.config.force_ipv4,
-                rate_limit=self.config.rate_limit,
-                use_aria2c=self.config.use_aria2c and bool(aria2c_exe),
-                aria2c_connections=self.config.aria2c_connections,
-                concurrent_fragments=self.config.concurrent_fragments,
-                temp_dir=active_temp_dir,
-                container_format=container,
-                embed_subtitles=embed_subs,
-                keep_external_subtitles=keep_ext_subs,
-                preferred_sub_langs=sub_langs,
-                auto_sub_fallback=dl_subs,
-                quality_preset=preset,
-                audio_quality_preset=audio_preset,
-                filename_template=self.config.filename_template,
-                fast_postprocess=self.config.fast_postprocess,
-                embed_thumbnail=self.config.embed_thumbnail,
-                embed_metadata=self.config.embed_metadata,
-                embed_chapters=self.config.embed_chapters,
-                split_chapters=self.config.split_chapters,
-                force_overwrite=self.config.force_overwrite,
-                sponsorblock_remove=self.config.sponsorblock_remove,
-                extra_args=self.config.extra_args,
+    def _copy_dialog(self, job: DownloadJob | None) -> None:
+        tools = Tools.resolve(self.config)
+        if not tools.ffprobe or not tools.ffmpeg:
+            QMessageBox.information(
+                self, "Save Windows copy", "Choose FFmpeg and FFprobe in Settings → Tools first."
             )
-            fmt_label = self._describe_batch_format(preset, audio_preset, container)
-            self.download_manager.enqueue(
-                req,
-                title=url,
-                format_summary=fmt_label,
-                ytdlp_exe=ytdlp_exe,
-                ffmpeg_exe=ffmpeg_exe,
-                aria2c_exe=aria2c_exe,
-            )
-
-    @staticmethod
-    def _describe_batch_format(preset: str, audio_preset: str, container: str) -> str:
-        if preset == "audio":
-            return "Audio (Med)" if audio_preset == "medium" else "Audio Only"
-        suffix = ""
-        if audio_preset == "none":
-            suffix = " / No Audio"
-        elif audio_preset == "medium":
-            suffix = " / Med Audio"
-        return f"{preset}{suffix} ({container})"
-
-    def _on_job_updated(self, job: DownloadJob) -> None:
-        self.downloads_tab.update_job(job)
-        if job.job_id == self._tracked_job_id:
-            self.main_tab.update_from_job(job)
-
-    def _update_downloads_tab_title(self, active: int, queued: int) -> None:
-        if active == 0 and queued == 0:
-            self.tabs.setTabText(self._downloads_tab_idx, "Downloads")
-        elif queued > 0:
-            self.tabs.setTabText(
-                self._downloads_tab_idx, f"Downloads ({active} active, {queued} queued)"
+            self._settings("Tools")
+            return
+        sidecar = None
+        if job and job.final_output_path:
+            path = job.final_output_path
+            sidecar = next(
+                (Path(p) for p in job.artifacts if Path(p).suffix.lower() in (".srt", ".vtt", ".ass")),
+                None,
             )
         else:
-            self.tabs.setTabText(self._downloads_tab_idx, f"Downloads ({active} active)")
-
-    def _retry_job(self, job_id: str) -> None:
-        self.download_manager.retry_job(
-            job_id,
-            ytdlp_exe=self.config.resolved_ytdlp(),
-            ffmpeg_exe=self.config.resolved_ffmpeg(),
-            aria2c_exe=self.config.resolved_aria2c(),
-        )
-
-    def _retry_failed_jobs(self) -> None:
-        for job in self.download_manager.jobs_list():
-            if job.status in ("Error", "Cancelled"):
-                self._retry_job(job.job_id)
-
-    def _open_job_folder(self, job_id: str) -> None:
-        job = self.download_manager.get_job(job_id)
-        if not job:
-            return
-        path = Path(job.final_output_path or job.request.output_path)
-        if path.is_file() and os.name == "nt":
-            subprocess.Popen(["explorer", f"/select,{path!s}"])
-            return
-        folder = path if path.is_dir() else path.parent
-        if folder.exists():
-            if os.name == "nt":
-                os.startfile(str(folder))
-            else:
-                subprocess.Popen(["xdg-open", str(folder)])
-
-    # --- Update yt-dlp ---
-
-    def _start_update_ytdlp(self) -> None:
-        if self._update_worker and self._update_worker.isRunning():
-            return
-        ytdlp_exe = self.config.resolved_ytdlp()
-        self.options_tab.set_updating_ytdlp(True, "Updating yt-dlp...")
-        self._update_worker = UpdateWorker(ytdlp_exe, managed_bin_dir(), self)
-        self._update_worker.log_line.connect(self.options_tab.append_log)
-        self._update_worker.finished_update.connect(self._on_update_finished)
-        self._update_worker.start()
-
-    def _on_update_finished(self, _ok: bool, summary: str) -> None:
-        self._update_worker = None
-        self.options_tab.set_updating_ytdlp(False, summary)
-        self.options_tab.refresh_detected_tools()
-        self._refresh_firefox_status()
-
-    # --- Quick menu & close ---
-
-    def _open_default_folder(self) -> None:
-        folder = Path(self.config.resolved_output_dir())
-        if folder.exists() and os.name == "nt":
-            os.startfile(str(folder))
-
-    def _show_about(self) -> None:
-        QMessageBox.about(
-            self,
-            "About YT-DLP-GUI",
-            f"<b>YT-DLP-GUI</b> v{__version__}<br>"
-            "PySide6 desktop GUI wrapper for <code>yt-dlp</code>.<br><br>"
-            "Supports concurrent multi-video downloads, format selection, thumbnail previews, "
-            "automatic subtitle embedding, cookies, proxies, aria2c acceleration, and clipping.",
-        )
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        if hasattr(self, "_toast"):
-            self._toast.reposition()
-
-    def closeEvent(self, event) -> None:
-        if self.download_manager.has_active_jobs():
-            reply = QMessageBox.question(
+            path = QFileDialog.getOpenFileName(
                 self,
-                "Downloads in Progress",
-                "One or more downloads are still running or queued.\n"
-                "Do you want to cancel them and exit?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
+                "Select an existing video",
+                self.config.resolved_output_dir(),
+                "Videos (*.mp4 *.mkv *.mov *.webm *.m4v *.avi *.ts);;All files (*)",
+            )[0]
+        if path:
+            dialog = CopyDialog(Path(path), tools, self, sidecar)
+            dialog.submitted.connect(self._copy_submit)
+            dialog.open()
+
+    def _copy_submit(self, req: DownloadRequest) -> None:
+        self.download_manager.submit(req, Path(req.output_path).name, Tools.resolve(self.config))
+        self.tabs.setCurrentIndex(1)
+
+    def _conflict(self, conflict: Conflict) -> None:
+        if self._closing:
+            conflict.answer = "cancel"
+            conflict.resolved.set()
+            return
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Files already exist")
+        msg.setTextFormat(Qt.TextFormat.PlainText)
+        msg.setText("What would you like to do with these files?")
+        msg.setInformativeText("\n".join(str(p) for p in conflict.paths[:6]))
+        keep = msg.addButton("Keep both", QMessageBox.ButtonRole.AcceptRole)
+        skip = msg.addButton("Skip", QMessageBox.ButtonRole.RejectRole)
+        overwrite = msg.addButton("Replace", QMessageBox.ButtonRole.DestructiveRole)
+        msg.setDefaultButton(keep)
+        msg.exec()
+        answers: dict[QAbstractButton, str] = {keep: "keep", skip: "skip", overwrite: "replace"}
+        conflict.answer = answers.get(msg.clickedButton(), "cancel")
+        conflict.resolved.set()
+        msg.deleteLater()
+
+    def _update_tool(self) -> None:
+        if self._update:
+            return
+        if self.download_manager.has_active_jobs() or self.main_tab.source.busy:
+            self.options_tab.update_status.setText("Finish or stop running jobs before updating.")
+            return
+        if self.config.ytdlp_path:
+            answer = QMessageBox.question(
+                self,
+                "Install yt-dlp",
+                "Install and switch to the managed version? Your existing path and binary will stay on disk.",
             )
-            if reply != QMessageBox.StandardButton.Yes:
-                event.ignore()
+            if answer != QMessageBox.StandardButton.Yes:
                 return
+        self.options_tab.update_btn.setEnabled(False)
+        self.options_tab.update_status.setText("Downloading and verifying the official release…")
+        self._update = task = UpdateWorker(managed_bin_dir(), self)
+        task.finished.connect(self._updated)
+        task.finished.connect(task.deleteLater)
+        task.start()
 
-        self.config.window_width = self.width()
-        self.config.window_height = self.height()
-        self._persist_settings()
+    def _updated(self) -> None:
+        task = self._update
+        self._update = None
+        if not task or self._closing:
+            return
+        if task.path:
+            self.options_tab.use_managed_path(task.path)
+            self.options_tab.refresh_detected_tools()
+        message = task.error or "Installed and verified yt-dlp " + task.version
+        self.options_tab.update_status.setText(message)
+        self.options_tab.append_log(message)
+        self.options_tab.update_btn.setEnabled(True)
 
-        if self._analyze_worker and self._analyze_worker.isRunning():
-            self._analyze_worker.cancel()
-            self._analyze_worker.wait(2000)
-        if self._capture_worker and self._capture_worker.isRunning():
-            self._capture_worker.cancel()
-            self._capture_worker.wait(3000)
-        if self._firefox_probe and self._firefox_probe.isRunning():
-            self._firefox_probe.wait(2000)
-        if self._thumb_worker and self._thumb_worker.isRunning():
-            self._thumb_worker.wait(1000)
-        if self._update_worker and self._update_worker.isRunning():
-            self._update_worker.wait(2000)
-        self.options_tab.wait_for_probes(2000)
-        self.download_manager.shutdown()
-        super().closeEvent(event)
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._closing:
+            if self.download_manager.has_active_jobs():
+                result = QMessageBox.question(
+                    self,
+                    "Downloads in progress",
+                    "Cancel running and queued jobs and exit?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if result != QMessageBox.StandardButton.Yes:
+                    event.ignore()
+                    return
+            self._closing = True
+            self._save.stop()
+            self.options_tab.shutdown()
+            self.main_tab.source.change("")
+            if self._update:
+                self._update.cancel()
+            self.download_manager.shutdown()
+            if not self.isMaximized():
+                self.config.window_width = self.width()
+                self.config.window_height = self.height()
+            self._persist()
+        if any(w.isRunning() for w in self.findChildren(QThread)):
+            event.ignore()
+            self.setEnabled(False)
+            self.setWindowTitle("Finishing background tasks…")
+            QTimer.singleShot(75, self, self.close)
+            return
+        event.accept()

@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "YT-DLP-GUI Stream Sniffer",
-  "version": "1.2.1",
-  "description": "Companion extension for YT-DLP-GUI: detects .m3u8, .mpd, and video/mp4 streams and forwards them to the local YT-DLP-GUI listener.",
+  "version": "2.0.0",
+  "description": "Send a selected media stream from one private Firefox tab to the local yt-dlp GUI.",
   "browser_specific_settings": {
     "gecko": {
       "id": "yt-dlp-gui-sniffer@weicheng-x.local",
@@ -13,11 +13,13 @@
   "permissions": [
     "webRequest",
     "tabs",
-    "<all_urls>",
-    "http://127.0.0.1/*"
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
-    "scripts": ["background.js"]
+    "scripts": [
+      "background.js"
+    ]
   },
   "browser_action": {
     "default_title": "YT-DLP-GUI Stream Sniffer",

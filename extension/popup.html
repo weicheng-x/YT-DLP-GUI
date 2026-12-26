@@ -36,11 +36,9 @@
 </head>
 <body>
   <h1>YT-DLP-GUI Stream Sniffer</h1>
-  <div id="status" class="status idle">Checking listener...</div>
-  <div class="tip">
-    <strong>One-time setup:</strong> Open <code>about:addons</code>, click this extension,
-    and set <strong>Run in Private Windows</strong> to <strong>Allow</strong>.
-  </div>
+  <div id="status" class="status idle">Checking companion…</div>
+  <button id="stop" hidden>Stop capture</button>
+  <div class="tip">Only the paired private tab is monitored. No cookies are sent. Reload this temporary add-on after restarting Firefox.</div>
   <script src="popup.js"></script>
 </body>
 </html>

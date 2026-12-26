@@ -14,12 +14,11 @@ class ThumbnailWidget(QWidget):
         super().__init__(parent)
         self._pixmap: QPixmap | None = None
         self._duration: str = ""
-        self.setMinimumSize(256, 144)
-        self.setFixedHeight(166)
+        self.setFixedSize(108, 61)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def sizeHint(self) -> QSize:
-        return QSize(295, 166)
+        return QSize(108, 61)
 
     def set_thumbnail_bytes(self, data: bytes) -> None:
         pix = QPixmap()
@@ -41,7 +40,7 @@ class ThumbnailWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
         rect = self.rect()
-        painter.fillRect(rect, QColor("#161618"))
+        painter.fillRect(rect, QColor("#262e39"))
 
         if self._pixmap and not self._pixmap.isNull():
             scaled = self._pixmap.scaled(
@@ -53,8 +52,8 @@ class ThumbnailWidget(QWidget):
             sy = max(0, (scaled.height() - rect.height()) // 2)
             painter.drawPixmap(0, 0, scaled, sx, sy, rect.width(), rect.height())
         else:
-            painter.setPen(QColor("#66666E"))
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "No Thumbnail")
+            painter.setPen(QColor("#63dfc1"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "▶")
 
         painter.setPen(QColor("#38383C"))
         painter.drawRect(rect.adjusted(0, 0, -1, -1))
@@ -64,7 +63,7 @@ class ThumbnailWidget(QWidget):
 
     def _paint_duration_badge(self, painter: QPainter, rect: QRect) -> None:
         font = QFont(self.font())
-        font.setPointSize(10)
+        font.setPixelSize(11)
         font.setBold(True)
         painter.setFont(font)
         fm = painter.fontMetrics()

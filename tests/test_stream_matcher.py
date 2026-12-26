@@ -1,9 +1,8 @@
-"""Tests for Playwright stream URL/MIME matching and cookie header formatting."""
+"""Tests for Firefox stream URL and MIME matching."""
 
 from __future__ import annotations
 
 from app.core.stream_matcher import (
-    format_cookie_header,
     is_stream_response,
     is_stream_url,
 )
@@ -24,18 +23,25 @@ def test_is_stream_url_matches_manifests_and_mp4_and_ignores_segments() -> None:
 
 
 def test_is_stream_response_checks_mime_and_min_mp4_size() -> None:
-    assert is_stream_response("https://cdn.example.com/manifest", "application/vnd.apple.mpegurl") is True
-    assert is_stream_response("https://cdn.example.com/stream", "application/dash+xml; charset=utf-8") is True
-    assert is_stream_response("https://cdn.example.com/clip", "video/mp4", content_length=250_000) is True
+    assert (
+        is_stream_response("https://cdn.example.com/manifest", "application/vnd.apple.mpegurl") is True
+    )
+    assert (
+        is_stream_response("https://cdn.example.com/stream", "application/dash+xml; charset=utf-8")
+        is True
+    )
+    assert (
+        is_stream_response("https://cdn.example.com/clip", "video/mp4", content_length=250_000) is True
+    )
     # Tiny mp4 tracking pixel/preview should be rejected
-    assert is_stream_response("https://cdn.example.com/pixel.mp4", "video/mp4", content_length=12_000) is False
+    assert (
+        is_stream_response("https://cdn.example.com/pixel.mp4", "video/mp4", content_length=12_000)
+        is False
+    )
     assert is_stream_response("https://cdn.example.com/page.html", "text/html") is False
 
 
-def test_format_cookie_header() -> None:
-    cookies = [
-        {"name": "sid", "value": "abc123"},
-        {"name": "cf_clearance", "value": "xyz"},
-        {"name": "", "value": "ignored"},
-    ]
-    assert format_cookie_header(cookies) == "sid=abc123; cf_clearance=xyz"
+def test_segment_and_error_payloads_are_rejected_even_with_media_hints() -> None:
+    assert not is_stream_response("https://cdn.example.org/0001.m4s", "video/mp4", 500_000)
+    assert not is_stream_response("https://cdn.example.org/master.m3u8", "text/html")
+    assert not is_stream_response("https://cdn.example.org/master.mpd", "application/json")

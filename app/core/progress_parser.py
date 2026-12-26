@@ -8,9 +8,10 @@ from app.models import ProgressInfo
 
 ARIA2_RE = re.compile(
     r"([0-9.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)\s*/\s*([0-9.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)"
-    r"(?:\((\d+)%\))?.*?(?:DL:([0-9.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB))?",
+    r"(?:\((\d+)%\))?",
     re.IGNORECASE,
 )
+ARIA2_SPEED_RE = re.compile(r"\bDL:([0-9.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)", re.IGNORECASE)
 
 UNIT_MULTIPLIERS: dict[str, int] = {
     "b": 1,
@@ -39,7 +40,10 @@ def detect_stream_stage(dest_path: str, completed_streams: int = 0) -> str:
     cleaned = (dest_path or "").strip().lower()
     if any(cleaned.endswith(ext) for ext in _SUBTITLE_EXTS):
         return "Subtitles"
-    if any(cleaned.endswith(ext) for ext in _AUDIO_EXTS) or "audio" in cleaned:
+    if (
+        any(cleaned.endswith(ext) for ext in _AUDIO_EXTS)
+        or ".faudio" in cleaned.replace("\\", "/").rsplit("/", 1)[-1]
+    ):
         return "Audio"
     if completed_streams == 0:
         return "Video"
@@ -81,10 +85,8 @@ def apply_progress_payload(payload: str, progress: ProgressInfo) -> None:
 
     if downloaded is not None:
         progress.downloaded_bytes = downloaded
-    if total is not None and total > 0:
-        progress.total_bytes = total
-    if speed is not None:
-        progress.speed_bytes = speed
+    progress.total_bytes = total or 0
+    progress.speed_bytes = speed or 0
     progress.fragment_index = frag_idx
     progress.fragment_count = frag_cnt
 
@@ -95,6 +97,8 @@ def apply_progress_payload(payload: str, progress: ProgressInfo) -> None:
         progress.percent = min(100.0, progress.downloaded_bytes / progress.total_bytes * 100.0)
     elif frag_cnt > 0 and frag_idx > 0:
         progress.percent = max(0.0, min(100.0, frag_idx / frag_cnt * 100.0))
+    else:
+        progress.percent = 0.0
 
     if status == "finished":
         progress.status = "Finalizing..."
@@ -118,8 +122,8 @@ def apply_aria2_line(line: str, progress: ProgressInfo) -> bool:
         progress.percent = float(match.group(5))
     elif progress.total_bytes > 0:
         progress.percent = min(100.0, progress.downloaded_bytes / progress.total_bytes * 100.0)
-    if match.group(6) and match.group(7):
-        progress.speed_bytes = _parse_size(match.group(6), match.group(7))
+    speed = ARIA2_SPEED_RE.search(line)
+    progress.speed_bytes = _parse_size(speed.group(1), speed.group(2)) if speed else 0
     progress.status = f"Downloading ({progress.percent:.1f}%)"
     return True
 

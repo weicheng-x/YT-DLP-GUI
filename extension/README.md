@@ -1,16 +1,30 @@
-# YT-DLP-GUI Companion Firefox Extension
+# Sniff Stream for Firefox
 
-This lightweight Firefox WebExtension works with YT-DLP-GUI's **Sniff Stream** button to capture `.m3u8`, `.mpd`, and `video/mp4` streams directly from your native Firefox browser — avoiding Cloudflare Turnstile / WebDriver bot detection.
+Use this optional companion with **YT-DLP-GUI v2.0.0**. It connects the desktop app to a private Firefox tab that you control. The v1 companion uses a different protocol and cannot pair with v2.
 
-## One-Time Setup in Firefox
+## Set up Firefox
 
-1. Open Firefox and navigate to `about:debugging#/runtime/this-firefox`.
-2. Click **Load Temporary Add-on...** and select `extension/manifest.json` (or install the packaged `.zip` if using Firefox Developer Edition / Nightly with `xpinstall.signatures.required = false`).
-3. Open `about:addons`, click **YT-DLP-GUI Stream Sniffer**, and set **Run in Private Windows** to **Allow**.
+1. Launch Firefox normally. Open `about:debugging#/runtime/this-firefox` or use **Settings → Firefox → Copy setup address** in the app.
+2. Remove the older temporary companion if it is still loaded. Select **Load Temporary Add-on**.
+3. Select the `manifest.json` in this folder. You can also load the separate **yt-dlp-gui-firefox-extension.zip** directly. The Windows application archive is a different ZIP.
+4. Open `about:addons`. Select **YT-DLP-GUI Stream Sniffer** and allow it to run in private windows.
+5. Repeat the temporary installation after restarting Firefox. See [Mozilla’s temporary add-on instructions](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/).
 
-## How It Works
+## Capture a stream
 
-1. Paste a video page URL in YT-DLP-GUI and click **Sniff Stream**.
-2. YT-DLP-GUI starts a loopback-only listener on `http://127.0.0.1:47892` (for up to 60 seconds) and opens the URL in a native Firefox Private Window.
-3. Click **Play** on the video. As soon as a stream manifest (`.m3u8` / `.mpd`) or `.mp4` stream is detected, the extension forwards the stream URL + headers (`User-Agent`, `Referer`, `Cookie`, page title) to YT-DLP-GUI and automatically closes just that tab.
-4. When YT-DLP-GUI is not actively sniffing, the extension does nothing and never closes any tabs.
+1. Paste a page link into **New download** and select **Sniff Stream**.
+2. The app opens a private Firefox tab and pairs it with this download. Use the page normally and start playback. Keep playback in that tab.
+3. If several candidates appear, pick one and select **Use stream**. You can extend the time or stop capture. The companion popup can also stop a session.
+4. Once analysis succeeds, choose your download options and select **Download**. The original page link stays in the app. If a temporary stream expires, use **Capture again** in Downloads.
+
+**The tab stays open by default.** Settings → Firefox offers automatic closing of the paired tab after successful analysis. Other tabs stay open.
+
+## If something goes wrong
+
+- **The setup page stays open.** Check that the v2 companion is loaded in the Firefox profile launched by the app, check private window permission, then stop and start a new session. Never share the local setup address.
+- **No streams appear.** Start the actual video, wait for playback to begin and check that the site did not open another tab. The companion looks for successful HLS playlists, DASH manifests and MP4 media responses. Individual fragments and subtitle files are ignored.
+- **The app detects a stream but cannot open it.** The URL may have expired, or the site may require playback within its own player. The companion does not transfer sign-in cookies, solve website challenges or decrypt protected media. Use it only for media you are allowed to download.
+
+## What the companion shares
+
+The extension needs permission to observe media hosted on different domains. It attaches its media listener to the paired tab for the current session. A one-time invitation establishes a short-lived connection to a random port on `127.0.0.1`. The app first receives candidate descriptions. For the selected stream it receives the media URL, content type and page title. Treat stream URLs as private. Browser cookies and authorization headers are excluded. The extension has no external service or saved capture history.

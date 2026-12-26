@@ -1,395 +1,603 @@
-"""Options tab for executable paths, default output, app behavior, and activity log."""
+"""Preferences for future jobs, executable checks, Firefox setup and safe activity logs."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from collections import deque
+from typing import Any
+
+from PySide6.QtCore import QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
-    QFileDialog,
-    QFormLayout,
-    QGroupBox,
+    QGridLayout,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QPlainTextEdit,
-    QPushButton,
-    QScrollArea,
+    QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from app.config import AppConfig
+from app import __version__
+from app.config import AppConfig, app_base_dir, default_downloads_dir, default_temp_dir
 from app.constants import (
+    BROWSERS,
     CONTAINERS,
     DEFAULT_FILENAME_TEMPLATE,
     LOG_FLUSH_INTERVAL_MS,
+    MAX_ARIA2_CONNECTIONS,
+    MAX_CONCURRENT_DOWNLOADS,
+    MAX_CONCURRENT_FRAGMENTS,
     MAX_LOG_LINES,
 )
-from app.icons import REFRESH_SVG, svg_icon
-from app.services.workers import ToolProbeWorker
+from app.core.planner import CAPTIONS, LANGUAGES, POLICIES, QUALITY, Tools
+from app.core.validation import redact_text
+from app.icons import FOLDER_OPEN_SVG, REFRESH_SVG
+from app.models import FirefoxEnvStatus
+from app.services.stream_sniffer import find_firefox_executable
+from app.services.workers import FirefoxProbeWorker, ToolProbeWorker
+from app.ui.controls import (
+    Browse,
+    Combo,
+    ShortLabel,
+    button,
+    divider,
+    field,
+    label,
+    panel,
+    scroll,
+)
 
 
 class OptionsTab(QWidget):
-    """Application settings tab with asynchronous binary detection and activity log."""
-
-    settings_changed = Signal()
+    settings_changed = Signal(str)
     update_ytdlp_requested = Signal()
-    always_on_top_toggled = Signal(bool)
-    clipboard_monitor_toggled = Signal(bool)
-    default_container_changed = Signal(str)
+    tools_checked = Signal(object)
 
-    def __init__(self, config: AppConfig, parent=None) -> None:
-        super().__init__(parent)
-        self._config = config
-        self._probe_worker: ToolProbeWorker | None = None
-        self._pending_logs: list[str] = []
+    def __init__(self, cfg: AppConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.controls: dict[str, QWidget] = {}
+        self._probe: ToolProbeWorker | None = None
+        self._firefox: FirefoxProbeWorker | None = None
+        self._pending_logs: deque[str] = deque(maxlen=MAX_LOG_LINES)
         self._log_timer = QTimer(self)
         self._log_timer.setSingleShot(True)
         self._log_timer.setInterval(LOG_FLUSH_INTERVAL_MS)
-        self._log_timer.timeout.connect(self._flush_logs)
-        self._build_ui()
-        self.load_from_config(config)
-        self._connect_signals()
-        self.refresh_detected_tools()
+        self._log_timer.timeout.connect(self._flush)
+        self._probe_timer = QTimer(self)
+        self._probe_timer.setSingleShot(True)
+        self._probe_timer.setInterval(550)
+        self._probe_timer.timeout.connect(self.refresh_detected_tools)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 4, 16, 10)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setDrawBase(False)
+        root.addWidget(self.tabs)
+        self.pages: dict[str, int] = {}
+        self._defaults()
+        self._tools()
+        self._network()
+        self._processing()
+        self._firefox_setup()
+        self._logs()
+        footer = QHBoxLayout()
+        self.status = ShortLabel(
+            "Settings are saved automatically. Queued jobs keep their original options.", "muted"
+        )
+        footer.addWidget(self.status, 1)
+        footer.addWidget(label("yt-dlp GUI   v" + __version__, "muted"))
+        root.addLayout(footer)
+        self._sync()
 
-    def _build_ui(self) -> None:
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+    def open_page(self, page: str) -> None:
+        self.tabs.setCurrentIndex(self.pages[page])
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    def _page(self, name: str) -> QVBoxLayout:
         content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(12, 10, 12, 12)
-        layout.setSpacing(10)
+        box = QVBoxLayout(content)
+        box.setContentsMargins(0, 10, 4, 4)
+        box.setSpacing(10)
+        self.pages[name] = self.tabs.addTab(scroll(content), name)
+        return box
 
-        layout.addWidget(self._build_executables_group())
-        layout.addWidget(self._build_output_group())
-        layout.addWidget(self._build_behavior_group())
-        layout.addWidget(self._build_log_group())
+    def _control(self, key: str, w: Any) -> Any:
+        self.controls[key] = w
+        value = getattr(self.cfg, key)
+        if isinstance(w, QCheckBox):
+            w.setChecked(value)
+            w.toggled.connect(lambda v: self._set(key, v))
+        elif isinstance(w, QSpinBox):
+            w.setValue(value)
+            w.valueChanged.connect(lambda v: self._set(key, v))
+        elif isinstance(w, Combo):
+            if w.isEditable() and w.findData(value) < 0:
+                w.setEditText(value)
+            else:
+                w.choose(value)
+            w.currentTextChanged.connect(lambda: self._set(key, w.value()))
+        elif isinstance(w, (Browse, QLineEdit)):
+            edit = w.edit if isinstance(w, Browse) else w
+            edit.setText(value)
+            edit.textChanged.connect(lambda v: self._set(key, v.strip()))
+        return w
 
-        scroll.setWidget(content)
-        outer.addWidget(scroll)
+    def _set(self, key: str, value: Any) -> None:
+        if getattr(self.cfg, key) == value:
+            return
+        setattr(self.cfg, key, value)
+        self._sync()
+        if key in ("ytdlp_path", "ffmpeg_path", "aria2c_path"):
+            self._probe_timer.start()
+        self.settings_changed.emit(key)
 
-    def _build_executables_group(self) -> QGroupBox:
-        exe_grp = QGroupBox("Executable Paths (leave blank to auto-detect from app folder / PATH)")
-        exe_form = QFormLayout(exe_grp)
-        exe_form.setSpacing(8)
+    def _box(self, key: str, name: str) -> QCheckBox:
+        return self._control(key, QCheckBox(name))
 
-        self.ytdlp_edit, self.ytdlp_status = self._add_path_row(
-            exe_form, "yt-dlp:", "Auto-detect yt-dlp", "Select yt-dlp executable"
+    def _number(self, key: str, name: str, maximum: int) -> QWidget:
+        spin = QSpinBox()
+        spin.setRange(1, maximum)
+        return field(name, self._control(key, spin))
+
+    def _select(self, key: str, name: str, values: Any, editable: bool = False) -> QWidget:
+        combo = Combo(values)
+        if editable:
+            combo.setEditable(True)
+            combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        return field(name, self._control(key, combo))
+
+    def _defaults(self) -> None:
+        box = self._page("Defaults")
+        card, layout = panel()
+        layout.addWidget(label("New downloads", "heading"))
+        layout.addWidget(
+            field(
+                "Default download folder",
+                self._control(
+                    "default_output_dir",
+                    Browse("Default download folder", placeholder=default_downloads_dir()),
+                ),
+            )
         )
-        self.ffmpeg_edit, self.ffmpeg_status = self._add_path_row(
-            exe_form, "ffmpeg:", "Auto-detect ffmpeg (needed for merging streams)", "Select ffmpeg executable"
+        grid = QGridLayout()
+        for n, control in enumerate(
+            (
+                self._select("default_quality", "Video quality", QUALITY),
+                self._select(
+                    "default_container", "Preferred container", [(c.upper(), c) for c in CONTAINERS]
+                ),
+                self._select("caption_mode", "Subtitles", CAPTIONS),
+                self._select("preferred_sub_langs", "Language or language code", LANGUAGES, True),
+                self._select("collision", "If the name exists", POLICIES),
+                self._number(
+                    "max_concurrent_downloads", "Simultaneous downloads", MAX_CONCURRENT_DOWNLOADS
+                ),
+            )
+        ):
+            grid.addWidget(control, n // 2, n % 2)
+            grid.setColumnStretch(n % 2, 1)
+        layout.addLayout(grid)
+        layout.addWidget(
+            label(
+                "Windows captions use MKV. For MP4, select Separate SRT file. Automatic language prefers manual English, then another available manual track.",
+                "muted",
+                wrap=True,
+            )
         )
-        self.aria2c_edit, self.aria2c_status = self._add_path_row(
-            exe_form, "aria2c:", "Auto-detect aria2c (optional fast downloader)", "Select aria2c executable"
+        layout.addWidget(self._box("include_auto", "Include auto-generated captions"))
+        layout.addWidget(
+            self._box("keep_external_subtitles", "Also save a separate subtitle file when embedding")
         )
-
-        btn_row = QHBoxLayout()
-        self.detect_btn = QPushButton(" Re-detect Tools")
-        self.detect_btn.setIcon(svg_icon(REFRESH_SVG, "#E6E6E6", 14))
-        self.update_btn = QPushButton("Update yt-dlp")
-        self.update_status_lbl = QLabel("")
-        self.update_status_lbl.setProperty("muted", True)
-        btn_row.addWidget(self.detect_btn)
-        btn_row.addWidget(self.update_btn)
-        btn_row.addWidget(self.update_status_lbl, 1)
-        exe_form.addRow("", btn_row)
-        return exe_grp
-
-    def _build_output_group(self) -> QGroupBox:
-        out_grp = QGroupBox("Default Output")
-        out_form = QFormLayout(out_grp)
-        out_form.setSpacing(8)
-
-        dir_row = QHBoxLayout()
-        dir_row.setContentsMargins(0, 0, 0, 0)
-        self.output_dir_edit = QLineEdit()
-        self.output_dir_edit.setPlaceholderText("Auto (System Downloads)")
-        self.output_dir_browse = QPushButton("Browse")
-        dir_row.addWidget(self.output_dir_edit, 1)
-        dir_row.addWidget(self.output_dir_browse)
-        out_form.addRow("Download Folder:", dir_row)
-
-        self.use_temp_dir_chk = QCheckBox(
-            "Stage downloads & post-processing in fast temp folder (recommended for HDD)"
-        )
-        out_form.addRow("", self.use_temp_dir_chk)
-
-        temp_row = QHBoxLayout()
-        temp_row.setContentsMargins(0, 0, 0, 0)
-        self.temp_dir_edit = QLineEdit()
-        self.temp_dir_edit.setPlaceholderText("Auto (System Temp on SSD)")
-        self.temp_dir_browse = QPushButton("Browse")
-        temp_row.addWidget(self.temp_dir_edit, 1)
-        temp_row.addWidget(self.temp_dir_browse)
-        out_form.addRow("Temp Staging Folder:", temp_row)
-
-        self.template_edit = QLineEdit()
-        self.template_edit.setPlaceholderText(DEFAULT_FILENAME_TEMPLATE)
-        out_form.addRow("Filename Template:", self.template_edit)
-
-        self.default_container_combo = QComboBox()
-        self.default_container_combo.addItems(list(CONTAINERS))
-        self.default_container_combo.setFixedWidth(120)
-        out_form.addRow("Default Container:", self.default_container_combo)
-        return out_grp
-
-    def _build_behavior_group(self) -> QGroupBox:
-        beh_grp = QGroupBox("Behavior")
-        beh_layout = QVBoxLayout(beh_grp)
-        beh_layout.setSpacing(6)
-
-        self.monitor_clip_chk = QCheckBox("Monitor clipboard for video URLs")
-        self.auto_analyze_chk = QCheckBox("Automatically run Analyze when a URL is copied")
-        self.always_on_top_chk = QCheckBox("Keep window always on top")
-
-        beh_layout.addWidget(self.monitor_clip_chk)
-        beh_layout.addWidget(self.auto_analyze_chk)
-        beh_layout.addWidget(self.always_on_top_chk)
-        return beh_grp
-
-    def _build_log_group(self) -> QGroupBox:
-        log_grp = QGroupBox("Activity Log")
-        log_layout = QVBoxLayout(log_grp)
-        log_layout.setSpacing(6)
-
-        self.log_view = QPlainTextEdit()
-        self.log_view.setReadOnly(True)
-        self.log_view.setMaximumBlockCount(MAX_LOG_LINES)
-        self.log_view.setMinimumHeight(140)
-        mono = QFont("Consolas", 9)
-        mono.setStyleHint(QFont.StyleHint.Monospace)
-        self.log_view.setFont(mono)
-        log_layout.addWidget(self.log_view)
-
-        log_btns = QHBoxLayout()
-        self.copy_log_btn = QPushButton("Copy Log")
-        self.clear_log_btn = QPushButton("Clear Log")
-        log_btns.addStretch(1)
-        log_btns.addWidget(self.copy_log_btn)
-        log_btns.addWidget(self.clear_log_btn)
-        log_layout.addLayout(log_btns)
-        return log_grp
-
-    def _add_path_row(
-        self, form: QFormLayout, label: str, placeholder: str, dialog_title: str
-    ) -> tuple[QLineEdit, QLabel]:
-        col = QVBoxLayout()
-        col.setSpacing(2)
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(divider())
         edit = QLineEdit()
-        edit.setPlaceholderText(placeholder)
-        browse_btn = QPushButton("Browse")
-        browse_btn.clicked.connect(lambda: self._browse_exe(edit, dialog_title))
-        row.addWidget(edit, 1)
-        row.addWidget(browse_btn)
+        edit.setPlaceholderText(DEFAULT_FILENAME_TEMPLATE)
+        layout.addWidget(
+            field(
+                "Automatic filename template (without file extension)",
+                self._control("filename_template", edit),
+            )
+        )
+        layout.addWidget(
+            label(
+                "Use %(title)s for the title and %(id)s for a unique media ID. Custom arguments are in New download → Advanced.",
+                "muted",
+                wrap=True,
+            )
+        )
+        box.addWidget(card)
+        other, behavior = panel()
+        behavior.addWidget(label("Window and clipboard", "heading"))
+        behavior.addWidget(self._box("always_on_top", "Keep this window on top"))
+        behavior.addWidget(self._box("monitor_clipboard", "Offer copied links in New download"))
+        behavior.addWidget(
+            self._box(
+                "auto_analyze_clipboard", "Automatically analyze a copied link when the editor is empty"
+            )
+        )
+        box.addWidget(other)
+        box.addStretch(1)
 
-        status_lbl = QLabel("")
-        status_lbl.setProperty("muted", True)
-        status_lbl.setWordWrap(True)
-        col.addLayout(row)
-        col.addWidget(status_lbl)
+    def _tools(self) -> None:
+        box = self._page("Tools")
+        card, layout = panel()
+        top = QHBoxLayout()
+        top.addWidget(label("Executable paths", "heading"))
+        top.addStretch(1)
+        self.refresh = button("Check tools", "", REFRESH_SVG)
+        self.refresh.clicked.connect(self.refresh_detected_tools)
+        ffmpeg = button("Get FFmpeg ↗", "link")
+        ffmpeg.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl("https://ffmpeg.org/download.html#build-windows"))
+        )
+        top.addWidget(ffmpeg)
+        top.addWidget(self.refresh)
+        layout.addLayout(top)
+        layout.addWidget(
+            label(
+                "Leave paths blank for automatic discovery. Keep FFprobe beside FFmpeg or on PATH.",
+                "muted",
+                wrap=True,
+            )
+        )
+        self.tool_labels = {}
+        for key, name in (
+            ("ytdlp", "yt-dlp"),
+            ("ffmpeg", "FFmpeg"),
+            ("ffprobe", "FFprobe"),
+            ("aria2c", "aria2c (optional)"),
+        ):
+            if key != "ffprobe":
+                picker = Browse(
+                    name,
+                    directory=False,
+                    filters="Programs (*.exe);;All files (*)",
+                    placeholder="Find automatically",
+                )
+                layout.addWidget(field(name, self._control(key + "_path", picker)))
+            status = ShortLabel(name + "  ·  Checking…", "muted")
+            self.tool_labels[key] = status
+            layout.addWidget(status)
+        layout.addWidget(divider())
+        self.update_btn = button("Install or update yt-dlp", "primary")
+        self.update_btn.clicked.connect(self.update_ytdlp_requested)
+        row = QHBoxLayout()
+        row.addWidget(self.update_btn)
+        self.update_status = label(
+            "Installs the stable release in your user folder. Custom installations stay unchanged.",
+            "muted",
+            wrap=True,
+        )
+        row.addWidget(self.update_status, 1)
+        layout.addLayout(row)
+        box.addWidget(card)
+        box.addStretch(1)
 
-        form.addRow(label, col)
-        return edit, status_lbl
-
-    def _connect_signals(self) -> None:
-        self.detect_btn.clicked.connect(self.refresh_detected_tools)
-        self.update_btn.clicked.connect(self.update_ytdlp_requested.emit)
-        self.output_dir_browse.clicked.connect(self._browse_output_dir)
-        self.use_temp_dir_chk.toggled.connect(self._on_use_temp_dir_toggled)
-        self.temp_dir_browse.clicked.connect(self._browse_temp_dir)
-        self.temp_dir_edit.editingFinished.connect(self.settings_changed.emit)
-
-        for edit in (self.ytdlp_edit, self.ffmpeg_edit, self.aria2c_edit):
-            edit.editingFinished.connect(self._on_exe_changed)
-
-        self.output_dir_edit.editingFinished.connect(self.settings_changed.emit)
-        self.template_edit.editingFinished.connect(self.settings_changed.emit)
-        self.default_container_combo.currentTextChanged.connect(self._on_container_changed)
-
-        self.monitor_clip_chk.toggled.connect(self._on_monitor_toggled)
-        self.auto_analyze_chk.toggled.connect(lambda _v: self.settings_changed.emit())
-        self.always_on_top_chk.toggled.connect(self._on_top_toggled)
-
-        self.clear_log_btn.clicked.connect(self._clear_logs)
-        self.copy_log_btn.clicked.connect(self._copy_logs)
-
-    def load_from_config(self, cfg: AppConfig) -> None:
-        self.ytdlp_edit.setText(cfg.ytdlp_path)
-        self.ffmpeg_edit.setText(cfg.ffmpeg_path)
-        self.aria2c_edit.setText(cfg.aria2c_path)
-        self.output_dir_edit.setText(cfg.default_output_dir)
-        self.use_temp_dir_chk.setChecked(cfg.use_temp_dir)
-        self.temp_dir_edit.setText(cfg.temp_dir)
-        self._update_temp_dir_controls(cfg.use_temp_dir)
-        self.template_edit.setText(cfg.filename_template)
-        idx = self.default_container_combo.findText(cfg.default_container)
-        self.default_container_combo.setCurrentIndex(max(0, idx))
-        self.monitor_clip_chk.setChecked(cfg.monitor_clipboard)
-        self.auto_analyze_chk.setChecked(cfg.auto_analyze_clipboard)
-        self.always_on_top_chk.setChecked(cfg.always_on_top)
-
-    def save_to_config(self, cfg: AppConfig) -> None:
-        cfg.ytdlp_path = self.ytdlp_edit.text().strip()
-        cfg.ffmpeg_path = self.ffmpeg_edit.text().strip()
-        cfg.aria2c_path = self.aria2c_edit.text().strip()
-        cfg.default_output_dir = self.output_dir_edit.text().strip()
-        cfg.use_temp_dir = self.use_temp_dir_chk.isChecked()
-        cfg.temp_dir = self.temp_dir_edit.text().strip()
-        cfg.filename_template = self.template_edit.text().strip() or DEFAULT_FILENAME_TEMPLATE
-        cfg.default_container = self.default_container_combo.currentText()
-        cfg.monitor_clipboard = self.monitor_clip_chk.isChecked()
-        cfg.auto_analyze_clipboard = self.auto_analyze_chk.isChecked()
-        cfg.always_on_top = self.always_on_top_chk.isChecked()
-
-    def set_clipboard_monitor_state(self, enabled: bool) -> None:
-        self.monitor_clip_chk.blockSignals(True)
-        self.monitor_clip_chk.setChecked(enabled)
-        self.monitor_clip_chk.blockSignals(False)
-
-    def set_default_container(self, container: str) -> None:
-        idx = self.default_container_combo.findText(container)
-        if idx >= 0:
-            self.default_container_combo.blockSignals(True)
-            self.default_container_combo.setCurrentIndex(idx)
-            self.default_container_combo.blockSignals(False)
+    def use_managed_path(self, path: str) -> None:
+        picker = self.controls["ytdlp_path"]
+        if isinstance(picker, Browse):
+            picker.setText(path)
 
     def refresh_detected_tools(self) -> None:
-        self.save_to_config(self._config)
-        for lbl in (self.ytdlp_status, self.ffmpeg_status, self.aria2c_status):
-            lbl.setText("Detecting...")
-            lbl.setProperty("statusOk", False)
-            lbl.setProperty("statusWarn", False)
-            lbl.setProperty("statusErr", False)
-            lbl.style().unpolish(lbl)
-            lbl.style().polish(lbl)
+        self._probe_timer.stop()
+        if self._probe:
+            self._probe.cancel()
+        self._probe = task = ToolProbeWorker(Tools.resolve(self.cfg), self)
+        self.refresh.setEnabled(False)
+        task.probed.connect(self._tools_probed)
+        task.finished.connect(self._probe_finished)
+        task.finished.connect(task.deleteLater)
+        task.start()
 
-        if self._probe_worker and self._probe_worker.isRunning():
+    def _tools_probed(self, results: dict[str, tuple[str, str]]) -> None:
+        if self.sender() is not self._probe:
             return
-        self._probe_worker = ToolProbeWorker(
-            self._config.resolved_ytdlp(),
-            self._config.resolved_ffmpeg(),
-            self._config.resolved_aria2c(),
-            self,
-        )
-        self._probe_worker.probed.connect(self._on_tools_probed)
-        self._probe_worker.start()
-
-    def wait_for_probes(self, timeout_ms: int = 2000) -> None:
-        if self._probe_worker and self._probe_worker.isRunning():
-            self._probe_worker.wait(timeout_ms)
-
-    def _on_tools_probed(self, results: dict[str, tuple[str, str]]) -> None:
-        self._probe_worker = None
-        ytdlp_path, ytdlp_ver = results.get("ytdlp", ("", ""))
-        ffmpeg_path, ffmpeg_ver = results.get("ffmpeg", ("", ""))
-        aria_path, aria_ver = results.get("aria2c", ("", ""))
-        self._set_tool_status(self.ytdlp_status, ytdlp_path, ytdlp_ver, required=True)
-        self._set_tool_status(self.ffmpeg_status, ffmpeg_path, ffmpeg_ver, required=False)
-        self._set_tool_status(self.aria2c_status, aria_path, aria_ver, required=False)
-
-    def _set_tool_status(
-        self, label: QLabel, resolved: str, version: str, required: bool
-    ) -> None:
-        if resolved:
-            ver_short = version[:50] if version else ""
-            txt = f"Detected: {resolved}" + (f"  [{ver_short}]" if ver_short else "")
-            label.setText(txt)
-            label.setProperty("statusOk", True)
-            label.setProperty("statusWarn", False)
-            label.setProperty("statusErr", False)
-        else:
-            label.setText(
-                "Not found — install or select executable path"
-                if required
-                else "Not detected (optional)"
+        for key, widget in self.tool_labels.items():
+            path, ver = results[key]
+            name = {"ytdlp": "yt-dlp", "ffmpeg": "FFmpeg", "ffprobe": "FFprobe", "aria2c": "aria2c"}[
+                key
+            ]
+            good = bool(ver)
+            state = "Ready" if good else "Check the executable" if path else "Not found"
+            widget.setText(
+                f"{name}  ·  {state}"
+                + ("  ·  " + ver if good else "")
+                + ("  ·  " + path if path else "")
             )
-            label.setProperty("statusOk", False)
-            label.setProperty("statusWarn", not required)
-            label.setProperty("statusErr", required)
-        label.style().unpolish(label)
-        label.style().polish(label)
+            widget.setStyleSheet(
+                "color:#74e6ca" if good else "" if key == "aria2c" else "color:#ffcb82"
+            )
+        self.tools_checked.emit(results)
 
-    def append_log(self, line: str) -> None:
-        self._pending_logs.append(line)
+    def _probe_finished(self) -> None:
+        if self.sender() is self._probe:
+            self._probe = None
+            self.refresh.setEnabled(True)
+
+    def _network(self) -> None:
+        box = self._page("Network")
+        card, layout = panel()
+        layout.addWidget(label("Transfer settings", "heading"))
+        cols = QHBoxLayout()
+        rate = QLineEdit()
+        rate.setPlaceholderText("Unlimited, e.g. 4M")
+        cols.addWidget(field("Default speed limit", self._control("rate_limit", rate)))
+        cols.addWidget(
+            self._number("concurrent_fragments", "Parallel fragments", MAX_CONCURRENT_FRAGMENTS)
+        )
+        layout.addLayout(cols)
+        cols = QHBoxLayout()
+        cols.addWidget(self._box("use_aria2c", "Use aria2c for direct downloads"))
+        cols.addWidget(
+            self._number("aria2c_connections", "Connections per file", MAX_ARIA2_CONNECTIONS)
+        )
+        layout.addLayout(cols)
+        layout.addWidget(self._box("force_ipv4", "Use IPv4 only"))
+        proxy = QLineEdit()
+        proxy.setPlaceholderText("Optional, e.g. http://localhost:8080")
+        layout.addWidget(field("Proxy", self._control("proxy", proxy)))
+        layout.addWidget(
+            label(
+                "Proxy addresses containing credentials are kept only for this session.",
+                "muted",
+                wrap=True,
+            )
+        )
+        box.addWidget(card)
+        card, layout = panel()
+        layout.addWidget(label("Sign-in for ordinary links", "heading"))
+        layout.addWidget(
+            label(
+                "Only use your own authorized session. These settings are separate from Sniff Stream.",
+                "muted",
+                wrap=True,
+            )
+        )
+        pair = QHBoxLayout()
+        pair.addWidget(
+            self._select(
+                "cookie_mode",
+                "Cookies",
+                (("Off", "none"), ("From browser", "browser"), ("From file", "file")),
+            )
+        )
+        pair.addWidget(
+            self._select("cookie_browser", "Browser", [(b.capitalize(), b) for b in BROWSERS])
+        )
+        layout.addLayout(pair)
+        layout.addWidget(
+            field("Browser profile (optional)", self._control("cookie_browser_profile", QLineEdit()))
+        )
+        layout.addWidget(
+            field(
+                "Cookies file",
+                self._control(
+                    "cookie_file",
+                    Browse("Cookies file", directory=False, filters="Cookies (*.txt);;All files (*)"),
+                ),
+            )
+        )
+        layout.addWidget(
+            self._box("mimic_firefox", "Use the Firefox profile and yt-dlp’s Firefox request mode")
+        )
+        self.probe_ff = button("Check Firefox profile support", "link")
+        self.probe_ff.clicked.connect(self._probe_profile)
+        layout.addWidget(self.probe_ff)
+        self.ff_status = label("", "muted", wrap=True)
+        self.ff_status.hide()
+        layout.addWidget(self.ff_status)
+        box.addWidget(card)
+        box.addStretch(1)
+
+    def _probe_profile(self) -> None:
+        if self._firefox:
+            return
+        self.probe_ff.setEnabled(False)
+        self._firefox = task = FirefoxProbeWorker(self.cfg.resolved_ytdlp(), self)
+        task.probed.connect(self._profile_result)
+        task.finished.connect(self._profile_done)
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _profile_result(self, result: FirefoxEnvStatus) -> None:
+        self.ff_status.setText(result.detail)
+        self.ff_status.show()
+
+    def _profile_done(self) -> None:
+        self.probe_ff.setEnabled(True)
+        self._firefox = None
+
+    def _processing(self) -> None:
+        box = self._page("Processing")
+        card, layout = panel()
+        layout.addWidget(label("Temporary files", "heading"))
+        layout.addWidget(self._box("use_temp_dir", "Stage downloads in a temporary folder"))
+        layout.addWidget(
+            self._control("temp_dir", Browse("Temporary folder", placeholder=default_temp_dir()))
+        )
+        layout.addWidget(
+            label(
+                "Each attempt has its own workspace. Leave staging off to use the destination drive throughout.",
+                "muted",
+                wrap=True,
+            )
+        )
+        box.addWidget(card)
+        card, layout = panel()
+        layout.addWidget(label("Optional video processing", "heading"))
+        layout.addWidget(self._box("fast_postprocess", "Skip optional processing for faster saves"))
+        layout.addWidget(
+            label(
+                "The app combines merging and caption conversion when possible. Optional steps may require additional passes.",
+                "muted",
+                wrap=True,
+            )
+        )
+        for key, name in (
+            ("embed_metadata", "Embed title and metadata"),
+            ("embed_chapters", "Embed chapters"),
+            ("embed_thumbnail", "Embed cover art"),
+            ("split_chapters", "Split chapters into files"),
+            ("sponsorblock_remove", "Remove sponsor segments using SponsorBlock"),
+        ):
+            layout.addWidget(self._box(key, name))
+        box.addWidget(card)
+        box.addStretch(1)
+
+    def _firefox_setup(self) -> None:
+        box = self._page("Firefox")
+        card, layout = panel(18, 12)
+        layout.addWidget(label("Sniff Stream in Firefox", "heading"))
+        self.companion = app_base_dir() / "extension"
+        found = (self.companion / "manifest.json").is_file()
+        layout.addWidget(
+            label(
+                "Firefox found"
+                if find_firefox_executable()
+                else "Install Firefox to use Sniff Stream.",
+                "accent" if find_firefox_executable() else "warning",
+            )
+        )
+        layout.addWidget(
+            label(
+                "1.   In a regular Firefox window, open about:debugging#/runtime/this-firefox.",
+                "field",
+                wrap=True,
+            )
+        )
+        row = QHBoxLayout()
+        copy = button("Copy setup address")
+        copy.clicked.connect(
+            lambda: QApplication.clipboard().setText("about:debugging#/runtime/this-firefox")
+        )
+        row.addWidget(copy)
+        browse = button("Open companion folder", "", FOLDER_OPEN_SVG)
+        browse.setEnabled(found)
+        browse.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.companion)))
+        )
+        row.addWidget(browse)
+        row.addStretch(1)
+        layout.addLayout(row)
+        if not found:
+            layout.addWidget(
+                label(
+                    "Extract the matching Firefox extension ZIP into a folder named extension beside the app.",
+                    "warning",
+                    wrap=True,
+                )
+            )
+        layout.addWidget(
+            label(
+                "2.   Choose Load Temporary Add-on and open the companion’s manifest.json.",
+                "field",
+                wrap=True,
+            )
+        )
+        layout.addWidget(
+            label(
+                "3.   In about:addons, select the companion and allow it to run in private windows.",
+                "field",
+                wrap=True,
+            )
+        )
+        layout.addWidget(
+            label(
+                "4.   Paste a page link, click Sniff Stream and press Play in the private tab.",
+                "field",
+                wrap=True,
+            )
+        )
+        layout.addWidget(
+            label(
+                "Reload the temporary add-on each time Firefox restarts. Older versions of the companion cannot connect to this app.",
+                "muted",
+                wrap=True,
+            )
+        )
+        layout.addWidget(divider())
+        layout.addWidget(
+            self._box("close_capture_tab", "Close the paired tab after successful analysis")
+        )
+        layout.addWidget(
+            label(
+                "Only the paired tab is monitored. The app receives the selected stream link and page title, without browser cookies. A site may limit playback to its own player.",
+                "muted",
+                wrap=True,
+            )
+        )
+        box.addWidget(card)
+        box.addStretch(1)
+
+    def _logs(self) -> None:
+        page = QWidget()
+        box = QVBoxLayout(page)
+        row = QHBoxLayout()
+        row.addWidget(label("Activity for this session", "heading"), 1)
+        copy = button("Copy")
+        copy.clicked.connect(self._copy)
+        clear = button("Clear")
+        clear.clicked.connect(self._clear)
+        row.addWidget(copy)
+        row.addWidget(clear)
+        box.addLayout(row)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("code")
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(MAX_LOG_LINES)
+        self.log_view.setPlaceholderText("Download, conversion and tool checks will appear here.")
+        self.log_view.setAccessibleName("Activity log")
+        box.addWidget(self.log_view, 1)
+        self.pages["Activity"] = self.tabs.addTab(page, "Activity")
+
+    def append_log(self, text: str) -> None:
+        self._pending_logs.append(redact_text(text))
         if not self._log_timer.isActive():
             self._log_timer.start()
 
-    def _flush_logs(self) -> None:
-        if not self._pending_logs:
-            return
-        batch = "\n".join(self._pending_logs)
-        self._pending_logs.clear()
-        self.log_view.appendPlainText(batch)
+    def _flush(self) -> None:
+        if self._pending_logs:
+            self.log_view.appendPlainText("\n".join(self._pending_logs))
+            self._pending_logs.clear()
 
-    def _clear_logs(self) -> None:
+    def _clear(self) -> None:
         self._pending_logs.clear()
-        self._log_timer.stop()
         self.log_view.clear()
 
-    def _copy_logs(self) -> None:
-        self._flush_logs()
+    def _copy(self) -> None:
+        self._flush()
         QApplication.clipboard().setText(self.log_view.toPlainText())
 
-    def set_updating_ytdlp(self, busy: bool, status_text: str = "") -> None:
-        self.update_btn.setEnabled(not busy)
-        if status_text:
-            self.update_status_lbl.setText(status_text)
+    def _sync(self) -> None:
+        cfg = self.cfg
+        settings = {
+            "cookie_mode": not cfg.mimic_firefox,
+            "cookie_browser": cfg.cookie_mode == "browser" and not cfg.mimic_firefox,
+            "cookie_browser_profile": cfg.cookie_mode == "browser"
+            and not cfg.mimic_firefox
+            or cfg.mimic_firefox
+            and cfg.cookie_browser == "firefox",
+            "cookie_file": cfg.cookie_mode == "file" and not cfg.mimic_firefox,
+            "temp_dir": cfg.use_temp_dir,
+            "auto_analyze_clipboard": cfg.monitor_clipboard,
+            "aria2c_connections": cfg.use_aria2c,
+        }
+        for key in (
+            "embed_metadata",
+            "embed_thumbnail",
+            "embed_chapters",
+            "split_chapters",
+            "sponsorblock_remove",
+        ):
+            settings[key] = not cfg.fast_postprocess
+        for key, enabled in settings.items():
+            self.controls[key].setEnabled(enabled)
 
-    def _on_exe_changed(self) -> None:
-        self.refresh_detected_tools()
-        self.settings_changed.emit()
-
-    def _on_container_changed(self, container: str) -> None:
-        self.default_container_changed.emit(container)
-        self.settings_changed.emit()
-
-    def _on_monitor_toggled(self, checked: bool) -> None:
-        self.clipboard_monitor_toggled.emit(checked)
-        self.settings_changed.emit()
-
-    def _on_top_toggled(self, checked: bool) -> None:
-        self.always_on_top_toggled.emit(checked)
-        self.settings_changed.emit()
-
-    def _browse_exe(self, target_edit: QLineEdit, title: str) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, title, target_edit.text(), "Executables (*.exe);;All Files (*.*)"
-        )
-        if path:
-            target_edit.setText(path)
-            self._on_exe_changed()
-
-    def _on_use_temp_dir_toggled(self, checked: bool) -> None:
-        self._update_temp_dir_controls(checked)
-        self.settings_changed.emit()
-
-    def _update_temp_dir_controls(self, enabled: bool) -> None:
-        self.temp_dir_edit.setEnabled(enabled)
-        self.temp_dir_browse.setEnabled(enabled)
-
-    def _browse_temp_dir(self) -> None:
-        start_dir = self.temp_dir_edit.text().strip() or self._config.resolved_temp_dir()
-        folder = QFileDialog.getExistingDirectory(
-            self, "Select Fast Temp Staging Folder", start_dir
-        )
-        if folder:
-            self.temp_dir_edit.setText(folder)
-            self.settings_changed.emit()
-
-    def _browse_output_dir(self) -> None:
-        start_dir = self.output_dir_edit.text().strip() or self._config.resolved_output_dir()
-        folder = QFileDialog.getExistingDirectory(
-            self, "Select Default Download Folder", start_dir
-        )
-        if folder:
-            self.output_dir_edit.setText(folder)
-            self.settings_changed.emit()
+    def shutdown(self) -> None:
+        self._probe_timer.stop()
+        for task in (self._probe, self._firefox):
+            if task:
+                task.cancel()

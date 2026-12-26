@@ -23,7 +23,7 @@ def check_firefox_impersonate_support(ytdlp_exe: str) -> tuple[bool, bool]:
         return curl_cffi_installed, False
     try:
         proc = subprocess.run(
-            [ytdlp_exe, "--list-impersonate-targets"],
+            [ytdlp_exe, "--ignore-config", "--list-impersonate-targets"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -102,7 +102,8 @@ def is_firefox_db_locked(profiles: list[Path]) -> bool:
         return False
 
     return any(
-        (p / "lock").is_symlink() or ((p / ".parentlock").exists() and (p / "cookies.sqlite-wal").exists())
+        (p / "lock").is_symlink()
+        or ((p / ".parentlock").exists() and (p / "cookies.sqlite-wal").exists())
         for p in profiles
     )
 
@@ -123,7 +124,9 @@ def probe_firefox_env(ytdlp_exe: str) -> FirefoxEnvStatus:
     if not profile_found:
         warnings.append("No Firefox profile with cookies.sqlite was found.")
     elif db_locked:
-        warnings.append("Firefox is currently running and may lock cookies.sqlite — close Firefox if cookie reading fails.")
+        warnings.append(
+            "Firefox is currently running and may lock cookies.sqlite — close Firefox if cookie reading fails."
+        )
 
     detail = (
         " ".join(warnings)

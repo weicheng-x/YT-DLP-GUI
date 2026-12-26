@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import math
 import re
-import shlex
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -24,8 +24,12 @@ def validate_url(url: str) -> str:
     if any(ch.isspace() for ch in cleaned):
         raise ValueError("URL must not contain whitespace.")
     parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise ValueError("URL must start with http:// or https:// and include a valid host.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Remove credentials from the link. Use authentication settings instead.")
+    if parsed.port == 0 or any(ord(c) < 32 for c in cleaned):
+        raise ValueError("Invalid URL. Check the address and port.")
     return cleaned
 
 
@@ -90,9 +94,7 @@ def validate_clip_time(value: str) -> str:
     if not cleaned:
         return ""
     if not _CLIP_TIME_RE.match(cleaned):
-        raise ValueError(
-            f"Invalid clip timestamp '{cleaned}'. Use SS, MM:SS, HH:MM:SS, or inf."
-        )
+        raise ValueError(f"Invalid clip timestamp '{cleaned}'. Use SS, MM:SS, HH:MM:SS, or inf.")
     return cleaned
 
 
@@ -101,7 +103,7 @@ def validate_rate_limit(value: str) -> str:
     cleaned = (value or "").strip()
     if not cleaned:
         return ""
-    if not _RATE_LIMIT_RE.match(cleaned):
+    if not _RATE_LIMIT_RE.fullmatch(cleaned) or not 0 < float(cleaned.rstrip("KMGkmg")) < math.inf:
         raise ValueError(
             f"Invalid rate limit '{cleaned}'. Use a number optionally ending in K, M, or G."
         )
@@ -114,29 +116,123 @@ def validate_proxy_url(value: str) -> str:
     if not cleaned:
         return ""
     parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in _PROXY_SCHEMES or not parsed.hostname:
-        raise ValueError(
-            f"Invalid proxy URL '{cleaned}'. Expected e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080."
-        )
+    try:
+        invalid = parsed.port == 0
+    except ValueError as exc:
+        raise ValueError("Proxy port must be a number between 1 and 65535.") from exc
+    if (
+        invalid
+        or parsed.scheme.lower() not in _PROXY_SCHEMES
+        or not parsed.hostname
+        or any(c.isspace() for c in cleaned)
+    ):
+        raise ValueError("Invalid proxy URL. Use an HTTP, HTTPS or SOCKS address.")
     return cleaned
 
 
 def parse_extra_args(raw: str) -> list[str]:
-    """Split Windows/POSIX extra CLI flags cleanly, stripping outer quotes per token."""
-    cleaned = (raw or "").strip()
-    if not cleaned:
-        return []
+    """Parse quoted fragments, including --key="a b", without a shell.
+
+    Keep Windows backslashes literal except in a run before a double quote.
+    An explicit empty value must not consume the next flag.
+    """
+    return [arg for arg, _, _ in argument_spans(raw)]
+
+
+def argument_spans(raw: str) -> list[tuple[str, int, int]]:
+    if "\0" in raw:
+        raise ValueError("Custom arguments contain an invalid character.")
+    tokens = []
+    i = 0
+    while i < len(raw):
+        if raw[i].isspace():
+            i += 1
+            continue
+        start = i
+        word = []
+        quote = ""
+        while i < len(raw) and (quote or not raw[i].isspace()):
+            c = raw[i]
+            i += 1
+            if c == "\\" and quote != "'":
+                begin = i - 1
+                while i < len(raw) and raw[i] == "\\":
+                    i += 1
+                count = i - begin
+                if i < len(raw) and raw[i] == '"':
+                    word.append("\\" * (count // 2))
+                    if count % 2:
+                        word.append('"')
+                        i += 1
+                else:
+                    word.append("\\" * count)
+            elif c == quote:
+                quote = ""
+            elif not quote and c in ("'", '"'):
+                quote = c
+            else:
+                word.append(c)
+        if quote:
+            raise ValueError("Close the unfinished quote in Advanced → Custom arguments.")
+        tokens.append(("".join(word), start, i))
+    return tokens
+
+
+def clip_seconds(value: str) -> float:
+    value = validate_clip_time(value)
+    if value.lower() == "inf":
+        return float("inf")
+    total = 0.0
+    for index, part in enumerate(value.split(":")):
+        amount = float(part or 0)
+        if index and amount >= 60:
+            raise ValueError("Use minutes and seconds from 00 to 59 after a colon.")
+        total = total * 60 + amount
+    if not math.isfinite(total):
+        raise ValueError("Choose a finite clip time.")
+    return total
+
+
+_SECRET_OPTIONS = re.compile(
+    r"(?:^|\s)(?:--(?:add-headers?|cookies|cookies-from-browser|proxy|username|password|video-password|"
+    r"ap-password|client-certificate-password|twofactor|netrc-cmd|extractor-args)|-[up])(?:=|\s|$)"
+    r"|(?:[?&]|\b)(?:token|authorization|key|signature|sig|cookie)\s*[:=]",
+    re.IGNORECASE,
+)
+
+
+def contains_secrets(raw: str) -> bool:
+    return bool(
+        _SECRET_OPTIONS.search(raw)
+        or re.search(r"(?:^|\s)-[pu]\S", raw)
+        or re.search(r"(?:https?|socks[45]h?)://[^\s/]+@", raw, re.IGNORECASE)
+    )
+
+
+def safe_origin(url: str) -> str:
     try:
-        tokens = shlex.split(cleaned, posix=False)
+        parsed = urlparse(url)
+        if not parsed.hostname:
+            return "[private link]"
+        return f"{parsed.scheme}://{parsed.hostname}/…"
     except ValueError:
-        tokens = cleaned.split()
-    normalized: list[str] = []
-    for tok in tokens:
-        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
-            normalized.append(tok[1:-1])
-        else:
-            normalized.append(tok)
-    return [t for t in normalized if t]
+        return "[private link]"
+
+
+def redact_text(text: str) -> str:
+    """Central display boundary for logs, errors and copied diagnostics."""
+    text = re.sub(r"(?i)\b(?:https?|socks[45]h?|ftp)://[^\s<>]+", lambda m: safe_origin(m[0]), text)
+    text = re.sub(
+        r"(?im)(?:cookie|authorization|x-api-key|set-cookie|proxy-authorization|referer)\s*[:=].*",
+        "[private header]",
+        text,
+    )
+    text = re.sub(
+        r"(?im)(?:--(?:add-headers?|password|video-password|cookies|netrc-cmd|proxy|extractor-args)|-p)(?:\s|=).*",
+        "[private option]",
+        text,
+    )
+    return re.sub(r"(?i)(token|signature|api[_-]?key|password|sig)=\S+", r"\1=***", text)
 
 
 def extract_domain_referer(url: str) -> str:
@@ -160,6 +256,10 @@ def redact_command_for_log(cmd: list[str]) -> str:
             masked.append(_mask_cookie_header(arg))
             redact_kind = None
             continue
+        if redact_kind == "secret":
+            masked.append("***")
+            redact_kind = None
+            continue
         if arg == "--proxy":
             redact_kind = "proxy"
             masked.append(arg)
@@ -171,23 +271,37 @@ def redact_command_for_log(cmd: list[str]) -> str:
         elif arg.startswith(("--add-headers=", "--add-header=")):
             flag, val = arg.split("=", 1)
             masked.append(f"{flag}={_mask_cookie_header(val)}")
+        elif re.match(r"^-[pu].+", arg):
+            masked.append(arg[:2] + "***")
+        elif contains_secrets(arg):
+            flag, sep, _ = arg.partition("=")
+            if not arg.startswith("-"):
+                masked.append("***")
+            elif sep:
+                masked.append(flag + "=***")
+            else:
+                masked.append(flag)
+                redact_kind = "secret"
         else:
-            masked.append(arg)
+            masked.append(redact_text(arg))
     return " ".join(masked)
 
 
 def _mask_cookie_header(header: str) -> str:
     if header.lower().startswith("cookie:"):
         return "Cookie:***"
-    return header
+    return "[private header]"
 
 
 def _mask_url_password(url: str) -> str:
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+        port = f":{parsed.port}" if parsed.port else ""
+    except ValueError:
+        return "[invalid proxy]"
     if not parsed.password:
-        return url
+        return safe_origin(url)
     user = parsed.username or ""
     host = parsed.hostname or ""
-    port = f":{parsed.port}" if parsed.port else ""
     auth = f"{user}:***@" if user else "***@"
-    return f"{parsed.scheme}://{auth}{host}{port}{parsed.path}"
+    return f"{parsed.scheme}://{auth}{host}{port}"

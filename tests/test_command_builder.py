@@ -39,7 +39,7 @@ def test_combined_manual_sub_embed_omits_write_subs_by_default() -> None:
     assert "--embed-subs" in cmd
     assert "--write-subs" not in cmd
     assert "--sub-langs" in cmd and "ja" in cmd
-    assert cmd[cmd.index("-f") + 1] == "hls-3401-1+hls-ts_AUDIO-0_2/hls-3401-1+bestaudio/bestvideo+bestaudio/best"
+    assert cmd[cmd.index("-f") + 1] == "hls-3401-1+hls-ts_AUDIO-0_2"
     assert cmd[-2:] == ["--", "https://tver.jp/episodes/eps5ywfigm"]
 
 
@@ -70,10 +70,10 @@ def test_auto_sub_fallback_for_direct_and_batch_downloads(tmp_path: Path) -> Non
     )
     cmd = build_download_command("yt-dlp", req)
     assert "--embed-subs" in cmd
-    assert "all,-live_chat" in cmd
-    assert "bestvideo[height<=720]+bestaudio/best[height<=720]/best" in cmd
+    assert "--sub-langs" not in cmd  # automatic preferred track
+    assert "bestvideo[height<=720]+bestaudio/best[height<=720]" in cmd
     assert "-S" in cmd and cmd[cmd.index("-S") + 1] == "ext:mp4:m4a"
-    assert cmd[cmd.index("-o") + 1].endswith("%(title)s.%(ext)s")
+    assert cmd[cmd.index("-o") + 1].endswith("%(title)s [%(id)s].%(ext)s")
 
 
 def test_subtitle_only_mode() -> None:
@@ -101,11 +101,11 @@ def test_batch_audio_quality_presets_and_subtitle_modes(tmp_path: Path) -> None:
     cmd_med = build_download_command("yt-dlp", req_med)
     assert (
         cmd_med[cmd_med.index("-f") + 1]
-        == "bestvideo[height<=1080]+bestaudio[abr<=128]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+        == "bestvideo[height<=1080]+bestaudio[abr<=128]/best[height<=1080][abr<=128]"
     )
     assert "--write-subs" in cmd_med
     assert "--embed-subs" not in cmd_med
-    assert "all,-live_chat" in cmd_med
+    assert "--sub-langs" not in cmd_med
 
     req_video_only = DownloadRequest(
         url="https://example.com/v2",
@@ -116,7 +116,7 @@ def test_batch_audio_quality_presets_and_subtitle_modes(tmp_path: Path) -> None:
         embed_subtitles=False,
     )
     cmd_vo = build_download_command("yt-dlp", req_video_only)
-    assert cmd_vo[cmd_vo.index("-f") + 1] == "bestvideo[height<=720]/bestvideo"
+    assert cmd_vo[cmd_vo.index("-f") + 1] == "bestvideo[height<=720]/best[height<=720]"
     assert "--write-subs" not in cmd_vo
     assert "--embed-subs" not in cmd_vo
 
@@ -127,7 +127,7 @@ def test_batch_audio_quality_presets_and_subtitle_modes(tmp_path: Path) -> None:
         audio_quality_preset="medium",
     )
     cmd_am = build_download_command("yt-dlp", req_audio_med)
-    assert cmd_am[cmd_am.index("-f") + 1] == "bestaudio[abr<=128]/bestaudio/best"
+    assert cmd_am[cmd_am.index("-f") + 1] == "bestaudio[abr<=128]/best[abr<=128]"
 
 
 def test_temp_dir_staging_uses_relative_output_and_paths_flags(tmp_path: Path) -> None:
@@ -146,7 +146,7 @@ def test_temp_dir_staging_uses_relative_output_and_paths_flags(tmp_path: Path) -
     cmd_file = build_download_command("yt-dlp", req_file)
     assert f"home:{out_dir}" in cmd_file
     assert f"temp:{temp_dir}" in cmd_file
-    assert cmd_file[cmd_file.index("-o") + 1] == "My Video.mp4"
+    assert cmd_file[cmd_file.index("-o") + 1] == "My Video.%(ext)s"
 
     # Directory target
     req_dir = DownloadRequest(
@@ -158,7 +158,7 @@ def test_temp_dir_staging_uses_relative_output_and_paths_flags(tmp_path: Path) -
     cmd_dir = build_download_command("yt-dlp", req_dir)
     assert f"home:{out_dir}" in cmd_dir
     assert f"temp:{temp_dir}" in cmd_dir
-    assert cmd_dir[cmd_dir.index("-o") + 1] == "%(title)s.%(ext)s"
+    assert cmd_dir[cmd_dir.index("-o") + 1] == "%(title)s [%(id)s].%(ext)s"
 
     # Same directory skips -P temp:
     req_same = DownloadRequest(
@@ -218,6 +218,7 @@ def test_batch_external_subtitles_for_tver_without_soft_embed(tmp_path: Path) ->
         auto_sub_fallback=True,
         embed_subtitles=False,
         keep_external_subtitles=False,
+        preferred_sub_langs="all,-live_chat",
     )
     cmd = build_download_command("yt-dlp", req)
     assert "--write-subs" in cmd

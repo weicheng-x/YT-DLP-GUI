@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
-from app.constants import DEFAULT_CONCURRENT_FRAGMENTS, DEFAULT_SUBTITLE_LANGS
+from app.constants import (
+    DEFAULT_CONCURRENT_FRAGMENTS,
+    DEFAULT_FILENAME_TEMPLATE,
+    DEFAULT_SUBTITLE_LANGS,
+)
 
 CODEC_PREFIX_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
     (("avc1", "h264"), "H.264"),
@@ -151,7 +156,7 @@ class AudioFormat:
         return f"{br_col} {ext_col} {codec_col}{extra_str}".rstrip()
 
 
-@dataclass
+@dataclass(frozen=True)
 class SubtitleFormat:
     """Represents a selectable subtitle track."""
 
@@ -187,13 +192,24 @@ class VideoInfo:
     raw_json: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(frozen=True)
 class DownloadRequest:
-    """Parameters describing a single download operation."""
+    """Immutable plan shared by the preview, queue and runner."""
 
     url: str
     output_path: str
-    mode: str = "combined"  # "combined", "video", "audio", "subtitle"
+    mode: str = "combined"  # combined, video (silent), audio, subtitle, copy
+    target_kind: str = ""  # folder or file. Empty only for older API callers.
+    caption_mode: str = ""  # windows, original, external, separate, burn, off
+    include_auto: bool = False
+    collision: str = "keep"
+    source_page: str = ""
+    copy_stream: int | None = None
+    copy_sidecar: str = ""
+    copy_language: str = ""
+    separate_inputs: bool = False
+    custom_format: bool = False
+    captured: bool = False
     video_format_id: str | None = None
     audio_format_id: str | None = None
     subtitle: SubtitleFormat | None = None
@@ -204,8 +220,6 @@ class DownloadRequest:
     cookie_file: str = ""
     mimic_firefox: bool = False
     custom_referer: str = ""
-    custom_user_agent: str = ""
-    custom_cookie_header: str = ""
     proxy: str = ""
     force_ipv4: bool = False
     rate_limit: str = ""
@@ -221,19 +235,99 @@ class DownloadRequest:
     quality_preset: str = "best"
     audio_quality_preset: str = "best"
     title_hint: str = ""
-    filename_template: str = "%(title)s"
+    filename_template: str = DEFAULT_FILENAME_TEMPLATE
     fast_postprocess: bool = False
     embed_thumbnail: bool = False
     embed_metadata: bool = False
     embed_chapters: bool = False
     split_chapters: bool = False
-    force_overwrite: bool = True
+    force_overwrite: bool = False
     sponsorblock_remove: bool = False
     clip_enabled: bool = False
     clip_start: str = ""
     clip_end: str = ""
     force_keyframes: bool = False
     extra_args: str = ""
+    arguments: tuple[str, ...] | None = None
+
+    @property
+    def is_folder(self) -> bool:
+        if self.target_kind:
+            return self.target_kind == "folder"
+        from pathlib import Path
+
+        path = Path(self.output_path)
+        return path.is_dir() or not path.suffix
+
+    @property
+    def captions(self) -> str:
+        if self.caption_mode:
+            return self.caption_mode
+        if self.mode == "subtitle":
+            return "external"
+        if not (self.subtitle or self.auto_sub_fallback) or self.mode == "audio":
+            return "off"
+        return "original" if self.embed_subtitles else "external"
+
+    @property
+    def target_mode(self) -> str:
+        if self.mode != "combined":
+            return self.mode
+        if self.quality_preset == "audio":
+            return "audio"
+        return "video" if self.audio_quality_preset == "none" else "combined"
+
+    @property
+    def native_caption_pipeline(self) -> bool:
+        # yt-dlp must see embedded text before it cuts/splits chapters or
+        # attaches cover art. Preserve that order when optional steps are on.
+        return (
+            self.target_mode == "combined"
+            and self.captions in ("windows", "original")
+            and not self.fast_postprocess
+            and not self.clip_enabled
+            and (
+                self.split_chapters
+                or self.sponsorblock_remove
+                or self.embed_thumbnail
+                or self.embed_metadata
+            )
+        )
+
+    @property
+    def custom_mux(self) -> bool:
+        if self.native_caption_pipeline:
+            return False
+        return self.target_mode in ("copy", "video") or (
+            self.target_mode == "combined"
+            and (
+                self.captions in ("windows", "burn")
+                or (self.captions == "original" and bool(self.subtitle and self.subtitle.is_auto))
+            )
+        )
+
+
+class JobState(str, Enum):
+    QUEUED = "Queued"
+    RUNNING = "Running"
+    CANCELLING = "Cancelling"
+    DONE = "Done"
+    WARNING = "Saved with warnings"
+    SKIPPED = "Skipped"
+    FAILED = "Error"
+    CANCELLED = "Cancelled"
+
+    @property
+    def terminal(self) -> bool:
+        return self not in (self.QUEUED, self.RUNNING, self.CANCELLING)
+
+
+@dataclass(frozen=True)
+class JobResult:
+    state: JobState
+    message: str
+    files: tuple[str, ...] = ()
+    recovery_dir: str = ""
 
 
 @dataclass
@@ -259,23 +353,24 @@ class DownloadJob:
     request: DownloadRequest
     title: str
     format_summary: str
-    status: str = "Queued"
+    status: JobState = JobState.QUEUED
+    attempt: int = 0
     progress: ProgressInfo = field(default_factory=ProgressInfo)
     elapsed_secs: int = 0
     error_message: str = ""
     final_output_path: str = ""
+    artifacts: tuple[str, ...] = ()
+    recovery_dir: str = ""
 
 
-@dataclass
+@dataclass(frozen=True)
 class CapturedStream:
-    """Stream URL and session headers intercepted via native Firefox companion extension."""
+    """Selected media from the paired Firefox tab, without browser credentials."""
 
     stream_url: str
     page_url: str
     page_title: str = ""
-    user_agent: str = ""
     referer: str = ""
-    cookie: str = ""
     content_type: str = ""
 
 
@@ -291,8 +386,4 @@ class FirefoxEnvStatus:
 
     @property
     def has_warning(self) -> bool:
-        return (
-            not self.impersonate_ready
-            or self.firefox_db_locked
-            or not self.firefox_profile_found
-        )
+        return not self.impersonate_ready or self.firefox_db_locked or not self.firefox_profile_found

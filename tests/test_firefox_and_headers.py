@@ -31,20 +31,21 @@ def test_mimic_firefox_cli_flags_and_no_duplicate_cookies_from_browser() -> None
     assert cmd[cmd.index("--referer") + 1] == "https://video.example.com/"
 
 
-def test_captured_stream_headers_and_cookie_redaction() -> None:
+def test_referer_and_redaction_of_explicit_private_arguments() -> None:
     req = DownloadRequest(
         url="https://cdn.example.com/master.m3u8",
         output_path=r"C:\Temp\out.mkv",
-        mimic_firefox=False,
         custom_referer="https://player.example.com/",
-        custom_user_agent="Mozilla/5.0 TestAgent",
-        custom_cookie_header="sid=secret_val; token=999",
+        arguments=(
+            "--user-agent",
+            "Mozilla/5.0 TestAgent",
+            "--add-headers",
+            "Cookie:sid=secret_val; token=999",
+        ),
     )
     cmd = build_download_command("yt-dlp", req)
     assert cmd[cmd.index("--referer") + 1] == "https://player.example.com/"
     assert cmd[cmd.index("--user-agent") + 1] == "Mozilla/5.0 TestAgent"
-    assert cmd[cmd.index("--add-headers") + 1] == "Cookie:sid=secret_val; token=999"
-
     redacted = redact_command_for_log(cmd)
     assert "secret_val" not in redacted
     assert "Cookie:***" in redacted
@@ -65,7 +66,9 @@ def test_probe_firefox_env_states(tmp_path: Path) -> None:
         assert "Ready" in status.detail
 
     with (
-        patch("app.services.firefox_env.check_firefox_impersonate_support", return_value=(False, False)),
+        patch(
+            "app.services.firefox_env.check_firefox_impersonate_support", return_value=(False, False)
+        ),
         patch("app.services.firefox_env.find_firefox_profiles", return_value=[profile]),
         patch("app.services.firefox_env.is_firefox_db_locked", return_value=True),
     ):

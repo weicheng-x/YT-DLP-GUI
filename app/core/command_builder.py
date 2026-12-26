@@ -6,41 +6,32 @@ from pathlib import Path
 
 from app.constants import (
     DEFAULT_FILENAME_TEMPLATE,
-    DEFAULT_SUBTITLE_LANGS,
     FIREFOX_IMPERSONATE_TARGET,
     MAX_ARIA2_CONNECTIONS,
     PROGRESS_TEMPLATE,
+    RESULT_PREFIX,
 )
 from app.core.validation import extract_domain_referer, parse_extra_args
 from app.models import DownloadRequest
 
-_PRESET_FORMAT_EXPRESSIONS: dict[str, str] = {
-    "best": "bestvideo+bestaudio/best",
-    "1080": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
-    "720": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
-    "480": "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
-    "audio": "bestaudio/best",
-}
 
-
-def _preset_format_expr(preset: str, audio_preset: str = "best") -> str:
-    if preset == "audio":
-        if audio_preset == "medium":
-            return "bestaudio[abr<=128]/bestaudio/best"
-        return "bestaudio/best"
-
-    height_filter = "" if preset not in ("1080", "720", "480") else f"[height<={preset}]"
-    if audio_preset == "none":
-        return f"bestvideo{height_filter}/bestvideo"
-    if audio_preset == "medium":
-        if height_filter:
-            return (
-                f"bestvideo{height_filter}+bestaudio[abr<=128]/"
-                f"bestvideo{height_filter}+bestaudio/best{height_filter}/best"
-            )
-        return "bestvideo+bestaudio[abr<=128]/bestvideo+bestaudio/best"
-
-    return _PRESET_FORMAT_EXPRESSIONS.get(preset, _PRESET_FORMAT_EXPRESSIONS["best"])
+def _format_expr(req: DownloadRequest) -> str:
+    """Never relax quality caps or silently substitute another manual format."""
+    height = f"[height<={req.quality_preset}]" if req.quality_preset in ("1080", "720", "480") else ""
+    bitrate = "[abr<=128]" if req.audio_quality_preset == "medium" else ""
+    video = req.video_format_id
+    audio = req.audio_format_id
+    if req.target_mode == "audio":
+        return audio or f"bestaudio{bitrate}/best{bitrate}"
+    if req.target_mode == "video":
+        return video or f"bestvideo{height}/best{height}"
+    if video and audio:
+        return video + ("," if req.separate_inputs else "+") + audio
+    if video:
+        return video
+    if audio:
+        return f"bestvideo{height}+{audio}"
+    return f"bestvideo{height}+bestaudio{bitrate}/best{height}{bitrate}"
 
 
 def _append_network_auth_args(
@@ -54,8 +45,6 @@ def _append_network_auth_args(
     url: str = "",
     mimic_firefox: bool = False,
     custom_referer: str = "",
-    custom_user_agent: str = "",
-    custom_cookie_header: str = "",
 ) -> None:
     if mimic_firefox:
         profile = cookie_browser_profile.strip()
@@ -75,11 +64,6 @@ def _append_network_auth_args(
         if custom_referer.strip():
             cmd.extend(["--referer", custom_referer.strip()])
 
-    if custom_user_agent.strip() and not mimic_firefox:
-        cmd.extend(["--user-agent", custom_user_agent.strip()])
-    if custom_cookie_header.strip():
-        cmd.extend(["--add-headers", f"Cookie:{custom_cookie_header.strip()}"])
-
     if proxy.strip():
         cmd.extend(["--proxy", proxy.strip()])
     if force_ipv4:
@@ -98,13 +82,14 @@ def build_analyze_command(
     extra_args: str = "",
     mimic_firefox: bool = False,
     custom_referer: str = "",
-    custom_user_agent: str = "",
-    custom_cookie_header: str = "",
 ) -> list[str]:
     """Build the yt-dlp command used to extract video metadata JSON."""
     cmd = [
         ytdlp_exe,
+        "--ignore-config",
         "--dump-single-json",
+        "--playlist-items",
+        "1",
         "--no-warnings",
         "--no-playlist",
         "--skip-download",
@@ -120,8 +105,6 @@ def build_analyze_command(
         url=url,
         mimic_firefox=mimic_firefox,
         custom_referer=custom_referer,
-        custom_user_agent=custom_user_agent,
-        custom_cookie_header=custom_cookie_header,
     )
     cmd.extend(parse_extra_args(extra_args))
     cmd.extend(["--", url])
@@ -135,121 +118,82 @@ def _same_directory(dir_a: str, dir_b: str) -> bool:
         return dir_a.strip().lower() == dir_b.strip().lower()
 
 
-def _resolve_output_targets(req: DownloadRequest) -> tuple[bool, str, str, str, str]:
-    """Return (is_dir_target, home_dir, temp_dir, exact_target, template_target).
-
-    When temp_dir is active (and distinct from home_dir), exact_target and
-    template_target are relative filenames so yt-dlp applies -P home: and -P temp:.
-    """
-    out_path = Path(req.output_path)
-    is_dir_target = out_path.is_dir() or not out_path.suffix
-    raw_temp = req.temp_dir.strip()
-    if is_dir_target:
-        home_dir = str(out_path)
-        tpl = (req.filename_template or DEFAULT_FILENAME_TEMPLATE).strip()
-        rel_template = f"{tpl}.%(ext)s"
-        if raw_temp and not _same_directory(home_dir, raw_temp):
-            return True, home_dir, raw_temp, rel_template, rel_template
-        full_template = str(out_path / rel_template)
-        return True, "", "", full_template, full_template
-
-    home_dir = str(out_path.parent)
-    rel_template = f"{out_path.stem}.%(ext)s"
-    if raw_temp and not _same_directory(home_dir, raw_temp):
-        return False, home_dir, raw_temp, out_path.name, rel_template
-    out_stem = str(out_path.with_suffix(""))
-    return False, "", "", str(out_path), f"{out_stem}.%(ext)s"
+def _append_output(cmd: list[str], req: DownloadRequest) -> None:
+    path = Path(req.output_path)
+    home = path if req.is_folder else path.parent
+    # A literal, user-supplied stem must not become a yt-dlp template.
+    stem = (
+        (req.filename_template or DEFAULT_FILENAME_TEMPLATE).strip()
+        if req.is_folder
+        else path.stem.replace("%", "%%")
+    )
+    template = stem + (".f%(format_id)s" if req.separate_inputs else "") + ".%(ext)s"
+    if req.temp_dir and not _same_directory(str(home), req.temp_dir):
+        cmd.extend(["-P", f"home:{home}", "-P", f"temp:{req.temp_dir}"])
+    else:
+        template = str(home).replace("%", "%%") + "/" + template
+    cmd.extend(["-o", template])
+    if req.separate_inputs:
+        # Both component downloads reuse a single language-qualified subtitle.
+        cmd.extend(["-o", "subtitle:" + str(home).replace("%", "%%") + "/captions.%(ext)s"])
 
 
 def _append_subtitle_args(cmd: list[str], req: DownloadRequest) -> None:
-    if req.mode == "subtitle":
+    mode = req.target_mode
+    if mode == "subtitle":
         cmd.append("--skip-download")
-        if req.subtitle:
-            cmd.append("--write-auto-subs" if req.subtitle.is_auto else "--write-subs")
-            cmd.extend(["--sub-langs", req.subtitle.lang])
-        else:
+    if req.captions == "off" or mode == "audio":
+        return
+    native_embed = req.captions in ("original", "windows") and not req.custom_mux and mode != "subtitle"
+    if native_embed:
+        cmd.append("--embed-subs")
+    if req.subtitle and req.subtitle.is_auto:
+        cmd.append("--write-auto-subs")
+    else:
+        if (
+            not native_embed
+            or req.keep_external_subtitles
+            or req.include_auto
+            or req.captions == "windows"
+        ):
             cmd.append("--write-subs")
-        return
-
-    if req.mode != "combined":
-        return
-
-    if req.subtitle is not None:
-        if req.subtitle.is_auto:
+        if req.include_auto and not req.subtitle:
             cmd.append("--write-auto-subs")
-            if req.embed_subtitles:
-                cmd.append("--embed-subs")
-        elif req.embed_subtitles:
-            cmd.append("--embed-subs")
-            if req.keep_external_subtitles:
-                cmd.append("--write-subs")
-        else:
-            cmd.append("--write-subs")
-        cmd.extend(["--sub-langs", req.subtitle.lang])
+    language = req.subtitle.lang if req.subtitle else req.preferred_sub_langs
+    if language and language != "auto":
+        cmd.extend(["--sub-langs", language])
+    if req.captions in ("windows", "burn", "separate"):
+        cmd.extend(["--sub-format", "srt/vtt/ass/ttml/best"])
+        if not req.separate_inputs:
+            cmd.extend(["--convert-subs", "srt"])
+    elif req.subtitle and req.subtitle.ext:
+        cmd.extend(["--sub-format", req.subtitle.ext + "/best"])
+
+
+def _append_format_args(cmd: list[str], req: DownloadRequest) -> None:
+    if req.target_mode == "subtitle":
         return
-
-    if req.auto_sub_fallback:
-        if req.embed_subtitles:
-            cmd.append("--embed-subs")
-            if req.keep_external_subtitles:
-                cmd.append("--write-subs")
-        else:
-            cmd.append("--write-subs")
-        sub_langs = (req.preferred_sub_langs or DEFAULT_SUBTITLE_LANGS).strip()
-        cmd.extend(["--sub-langs", sub_langs or DEFAULT_SUBTITLE_LANGS])
-
-
-def _append_format_args(
-    cmd: list[str],
-    req: DownloadRequest,
-    is_dir_target: bool,
-    exact_target: str,
-    template_target: str,
-) -> None:
-    if req.mode == "subtitle":
-        cmd.extend(["-o", template_target])
+    if not req.custom_format:
+        cmd.extend(["-f", _format_expr(req)])
+    if req.target_mode == "audio":
+        cmd.append("--extract-audio")
         return
-    if req.mode == "video":
-        fmt_expr = f"{req.video_format_id}/bestvideo" if req.video_format_id else "bestvideo"
-        cmd.extend(["-f", fmt_expr, "-o", template_target])
-        return
-    if req.mode == "audio":
-        fmt_expr = f"{req.audio_format_id}/bestaudio" if req.audio_format_id else "bestaudio"
-        cmd.extend(["-f", fmt_expr, "-o", template_target])
-        return
-
-    is_preset_mode = not req.video_format_id and not req.audio_format_id
-    if req.video_format_id and req.audio_format_id:
-        fmt_expr = (
-            f"{req.video_format_id}+{req.audio_format_id}/"
-            f"{req.video_format_id}+bestaudio/bestvideo+bestaudio/best"
-        )
-    elif req.video_format_id:
-        fmt_expr = f"{req.video_format_id}/bestvideo+bestaudio/best"
-    elif req.audio_format_id:
-        fmt_expr = f"{req.audio_format_id}/bestaudio/best"
-    else:
-        fmt_expr = _preset_format_expr(req.quality_preset, req.audio_quality_preset)
-    cmd.extend(["-f", fmt_expr])
-
-    if is_preset_mode and req.container_format == "mp4" and req.quality_preset != "audio":
+    if req.captions == "windows":
+        cmd.extend(["-S", "res,fps,vcodec:h264,acodec:aac"])
+    elif req.container_format == "mp4":
         cmd.extend(["-S", "ext:mp4:m4a"])
-
-    use_container = (
-        bool(req.container_format)
-        and req.container_format != "auto"
-        and req.quality_preset != "audio"
-    )
-    if use_container:
+    if req.separate_inputs:
+        # The final mux handles AAC framing and timestamps. No intermediate fixup pass.
+        cmd.extend(["--fixup", "never"])
+        return
+    if req.container_format and req.container_format != "auto":
         cmd.extend(["--merge-output-format", req.container_format])
-    if use_container and not is_dir_target:
-        cmd.extend(["-o", exact_target])
-    else:
-        cmd.extend(["-o", template_target])
+        if not req.custom_mux and "--recode-video" not in (req.arguments or ()):
+            cmd.extend(["--remux-video", req.container_format])
 
 
 def _append_postprocess_args(cmd: list[str], req: DownloadRequest) -> None:
-    if req.mode == "combined" and not req.fast_postprocess:
+    if req.target_mode == "combined" and not req.fast_postprocess:
         if req.embed_thumbnail:
             cmd.append("--embed-thumbnail")
         if req.embed_metadata:
@@ -263,10 +207,17 @@ def _append_postprocess_args(cmd: list[str], req: DownloadRequest) -> None:
         if req.sponsorblock_remove:
             cmd.extend(["--sponsorblock-remove", "sponsor"])
 
+    if req.captured:
+        # Keep the signed URL out of embedded extractor metadata, including MKV attachments.
+        cmd.extend(["--no-embed-info-json", "--no-write-info-json"])
     if req.download_thumbnail:
         cmd.append("--write-thumbnail")
 
-    if req.clip_enabled and (req.clip_start.strip() or req.clip_end.strip()):
+    if (
+        req.target_mode != "subtitle"
+        and req.clip_enabled
+        and (req.clip_start.strip() or req.clip_end.strip())
+    ):
         start = req.clip_start.strip() or "00:00:00"
         end = req.clip_end.strip() or "inf"
         cmd.extend(["--download-sections", f"*{start}-{end}"])
@@ -283,7 +234,14 @@ def build_download_command(
     """Build the full yt-dlp download command from a DownloadRequest."""
     cmd = [
         ytdlp_exe,
+        "--ignore-config",
         "--newline",
+        "--playlist-items",
+        "1",
+        "--print",
+        f"after_move:{RESULT_PREFIX}%(filepath)j",
+        "--no-simulate",
+        "--no-quiet",
         "--no-playlist",
         "--progress",
         "--progress-template",
@@ -291,8 +249,7 @@ def build_download_command(
     ]
     if ffmpeg_exe:
         cmd.extend(["--ffmpeg-location", ffmpeg_exe])
-    if req.force_overwrite:
-        cmd.append("--force-overwrites")
+    cmd.append("--no-overwrites")
 
     _append_network_auth_args(
         cmd,
@@ -305,8 +262,6 @@ def build_download_command(
         url=req.url,
         mimic_firefox=req.mimic_firefox,
         custom_referer=req.custom_referer,
-        custom_user_agent=req.custom_user_agent,
-        custom_cookie_header=req.custom_cookie_header,
     )
     if req.rate_limit.strip():
         cmd.extend(["--limit-rate", req.rate_limit.strip()])
@@ -325,13 +280,11 @@ def build_download_command(
             ]
         )
 
-    is_dir_target, home_dir, temp_dir, exact_target, template_target = _resolve_output_targets(req)
-    if home_dir and temp_dir:
-        cmd.extend(["-P", f"home:{home_dir}", "-P", f"temp:{temp_dir}"])
-    _append_format_args(cmd, req, is_dir_target, exact_target, template_target)
+    _append_output(cmd, req)
     _append_subtitle_args(cmd, req)
+    _append_format_args(cmd, req)
     _append_postprocess_args(cmd, req)
 
-    cmd.extend(parse_extra_args(req.extra_args))
+    cmd.extend(req.arguments if req.arguments is not None else parse_extra_args(req.extra_args))
     cmd.extend(["--", req.url])
     return cmd

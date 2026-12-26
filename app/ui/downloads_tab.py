@@ -1,314 +1,262 @@
-"""Concurrent downloads queue tab displaying active, queued, and completed jobs."""
+"""Downloads, recovery actions and existing-file caption conversion."""
 
 from __future__ import annotations
 
-import time
-
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QModelIndex, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QKeyEvent, QMouseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
-    QProgressBar,
-    QPushButton,
-    QSpinBox,
-    QTableWidget,
-    QTableWidgetItem,
+    QMenu,
+    QStackedWidget,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
 
-from app.constants import (
-    DEFAULT_CONCURRENT_DOWNLOADS,
-    MAX_CONCURRENT_DOWNLOADS,
-    MIN_CONCURRENT_DOWNLOADS,
+from app.icons import CAPTION_SVG, DOWNLOAD_SVG, PLUS_SVG, svg_icon
+from app.models import DownloadJob, JobState
+from app.services.download_manager import DownloadManager
+from app.theme import MINT
+from app.ui.controls import button, label
+from app.ui.queue_model import (
+    ACTION_WIDTH,
+    ROW_HEIGHT,
+    QueueDelegate,
+    QueueModel,
+    action_rects,
 )
-from app.icons import (
-    CANCEL_SVG,
-    FOLDER_OPEN_SVG,
-    PLUS_SVG,
-    RETRY_SVG,
-    TRASH_SVG,
-    svg_icon,
-)
-from app.models import DownloadJob, format_bytes, format_duration
-
-_COL_VIDEO = 0
-_COL_FORMAT = 1
-_COL_PROGRESS = 2
-_COL_SIZE_SPEED = 3
-_COL_STATUS = 4
-_COL_ACTIONS = 5
-
-_UI_THROTTLE_SECS = 0.1
 
 
-def _actions_state_key(status: str) -> str:
-    if status == "Done":
-        return "done"
-    if status in ("Error", "Cancelled"):
-        return "retryable"
-    return "active"
+class DownloadTable(QTableView):
+    action = Signal(str, str)
+    menu = Signal(int, object)
+
+    def __init__(self, model: QueueModel):
+        super().__init__()
+        self.jobs = model
+        self.setAccessibleName("Downloads. Enter for the main action. Shift+F10 for more actions.")
+        self.setModel(model)
+        self.setItemDelegate(QueueDelegate(self))
+        self.setShowGrid(False)
+        self.horizontalHeader().hide()
+        self.verticalHeader().hide()
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.verticalHeader().setDefaultSectionSize(ROW_HEIGHT)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setMouseTracking(True)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._context)
+        self.doubleClicked.connect(self._double_click)
+        self._pressed: tuple[str, str] | None = None
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        available = max(0, self.viewport().width() - ACTION_WIDTH)
+        left = round(available * 0.54)
+        for n, w in enumerate((left, available - left, ACTION_WIDTH)):
+            self.setColumnWidth(n, w)
+
+    def _hit(self, point: QPoint) -> tuple[str, str] | None:
+        index = self.indexAt(point)
+        if not index.isValid() or index.column() != 2:
+            return None
+        first, more = action_rects(self.visualRect(index))
+        key = self.jobs.jobs[index.row()].job_id
+        if first.contains(point):
+            return key, self.jobs.rows[index.row()].verb
+        if more.contains(point):
+            return key, "menu"
+        return None
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._pressed = (
+            self._hit(event.position().toPoint())
+            if event.button() == Qt.MouseButton.LeftButton
+            else None
+        )
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        point = event.position().toPoint()
+        hit = self._hit(point)
+        super().mouseReleaseEvent(event)
+        if hit and hit == self._pressed:
+            if hit[1] == "menu":
+                self._context(point)
+            else:
+                self.action.emit(*hit)
+        self._pressed = None
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self.viewport().setCursor(
+            Qt.CursorShape.PointingHandCursor
+            if self._hit(event.position().toPoint())
+            else Qt.CursorShape.ArrowCursor
+        )
+        super().mouseMoveEvent(event)
+
+    def _context(self, point: QPoint) -> None:
+        i = self.indexAt(point)
+        if i.isValid():
+            self.menu.emit(i.row(), self.viewport().mapToGlobal(point))
+
+    def _double_click(self, index: QModelIndex) -> None:
+        if index.column() != 2:
+            self.action.emit(self.jobs.jobs[index.row()].job_id, "details")
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        i = self.currentIndex()
+        if i.isValid():
+            if event.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return, Qt.Key.Key_Space):
+                self.action.emit(self.jobs.jobs[i.row()].job_id, self.jobs.rows[i.row()].verb)
+                return
+            if event.key() == Qt.Key.Key_Menu or (
+                event.key() == Qt.Key.Key_F10 and event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+            ):
+                self.menu.emit(i.row(), self.viewport().mapToGlobal(self.visualRect(i).center()))
+                return
+        super().keyPressEvent(event)
 
 
 class DownloadsTab(QWidget):
-    """Tab showing multi-download queue table, concurrency limit, and batch actions."""
+    action = Signal(str, str)
+    new_download = Signal()
 
-    batch_add_requested = Signal()
-    max_concurrent_changed = Signal(int)
-    cancel_job_requested = Signal(str)
-    retry_job_requested = Signal(str)
-    remove_job_requested = Signal(str)
-    open_folder_requested = Signal(str)
-    cancel_all_requested = Signal()
-    retry_failed_requested = Signal()
-    clear_done_requested = Signal()
-
-    def __init__(self, max_concurrent: int = DEFAULT_CONCURRENT_DOWNLOADS, parent=None) -> None:
-        super().__init__(parent)
-        self._row_by_job: dict[str, int] = {}
-        self._bar_by_job: dict[str, QProgressBar] = {}
-        self._action_state_by_job: dict[str, str] = {}
-        self._last_status_by_job: dict[str, str] = {}
-        self._last_title_by_job: dict[str, str] = {}
-        self._last_dest_by_job: dict[str, str] = {}
-        self._last_fmt_by_job: dict[str, str] = {}
-        self._last_paint_by_job: dict[str, float] = {}
-        self._mono_font = QFont("Consolas", 9)
-        self._mono_font.setStyleHint(QFont.StyleHint.Monospace)
-        self._build_ui(max_concurrent)
-        self._connect_signals()
-        self._sync_empty_state()
-
-    def _build_ui(self, max_concurrent: int) -> None:
+    def __init__(self, manager: DownloadManager):
+        super().__init__()
+        self.manager = manager
+        self.model = QueueModel(self)
+        self.table = DownloadTable(self.model)
+        self.table.menu.connect(self._menu)
+        self.table.action.connect(self.action)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
-        layout.addLayout(self._build_toolbar(max_concurrent))
-
-        self.empty_label = QLabel(
-            "No downloads yet.\n\n"
-            "Click 'Download' or '+ Queue' on the Main tab, or click '+ Add URLs (Batch)' "
-            "above to download multiple videos simultaneously."
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(10)
+        row = QHBoxLayout()
+        row.addWidget(label("Downloads", "title"))
+        row.addStretch(1)
+        self.convert = button(
+            "Save Windows copy…",
+            "",
+            CAPTION_SVG,
+            tip="Create an MKV with switchable SRT captions from an existing video. Keep the original.",
         )
-        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_label.setProperty("muted", True)
-        self.empty_label.setWordWrap(True)
-        layout.addWidget(self.empty_label, 1)
-
-        self.table = self._build_table()
-        layout.addWidget(self.table, 1)
-
-    def _build_toolbar(self, max_concurrent: int) -> QHBoxLayout:
-        bar = QHBoxLayout()
-        bar.setSpacing(6)
-
-        self.batch_btn = QPushButton(" Add URLs (Batch)")
-        self.batch_btn.setIcon(svg_icon(PLUS_SVG, "#E6E6E6", 14))
-        self.batch_btn.setIconSize(QSize(14, 14))
-
-        self.max_spin = QSpinBox()
-        self.max_spin.setRange(MIN_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_DOWNLOADS)
-        self.max_spin.setValue(
-            max(MIN_CONCURRENT_DOWNLOADS, min(MAX_CONCURRENT_DOWNLOADS, max_concurrent))
+        self.convert.clicked.connect(lambda: self.action.emit("", "copy"))
+        row.addWidget(self.convert)
+        self.clear_btn = button(
+            "Clear completed",
+            tip="Remove completed and skipped entries from this list. Keep the files.",
         )
-        self.max_spin.setFixedWidth(56)
+        self.clear_btn.clicked.connect(manager.clear_finished)
+        row.addWidget(self.clear_btn)
+        new = button("New download", "primary", PLUS_SVG)
+        new.clicked.connect(self.new_download)
+        row.addWidget(new)
+        layout.addLayout(row)
+        status = QHBoxLayout()
+        self.summary = label("", "muted")
+        status.addWidget(self.summary, 1)
+        self.retry_all = button("Retry failed", "link")
+        self.retry_all.clicked.connect(lambda: self.action.emit("", "retry_failed"))
+        status.addWidget(self.retry_all)
+        self.cancel_all = button("Cancel all", "link")
+        self.cancel_all.clicked.connect(lambda: self.action.emit("", "cancel_all"))
+        status.addWidget(self.cancel_all)
+        layout.addLayout(status)
+        self.stack = QStackedWidget()
+        empty = QWidget()
+        empty_box = QVBoxLayout(empty)
+        empty_box.addStretch(1)
+        logo = label()
+        logo.setPixmap(svg_icon(DOWNLOAD_SVG, MINT, 32).pixmap(32, 32))
+        for w in [
+            logo,
+            label("No downloads yet", "heading"),
+            label("Paste a link in New download to get started.", "muted"),
+        ]:
+            empty_box.addWidget(w, alignment=Qt.AlignmentFlag.AlignCenter)
+        empty_box.addStretch(1)
+        self.stack.addWidget(empty)
+        self.stack.addWidget(self.table)
+        layout.addWidget(self.stack, 1)
+        self.refresh = QTimer(self)
+        self.refresh.setSingleShot(True)
+        self.refresh.setInterval(60)
+        self.refresh.timeout.connect(self._counts)
+        self._states: dict[str, JobState] = {}
+        manager.job_added.connect(self._add)
+        manager.job_updated.connect(self._update)
+        manager.job_removed.connect(self._remove)
+        for job in manager.jobs_list():
+            self._add(job)
+        self._counts()
 
-        self.retry_failed_btn = QPushButton("Retry Failed")
-        self.cancel_all_btn = QPushButton("Cancel All")
-        self.clear_done_btn = QPushButton("Clear Done")
+    def _add(self, job: DownloadJob) -> None:
+        self.model.add(job)
+        self._states[job.job_id] = job.status
+        self.refresh.start()
 
-        bar.addWidget(self.batch_btn)
-        bar.addSpacing(8)
-        bar.addWidget(QLabel("Max Concurrent:"))
-        bar.addWidget(self.max_spin)
-        bar.addStretch(1)
-        bar.addWidget(self.retry_failed_btn)
-        bar.addWidget(self.cancel_all_btn)
-        bar.addWidget(self.clear_done_btn)
-        return bar
+    def _update(self, job: DownloadJob) -> None:
+        self.model.update_job(job)
+        if self._states.get(job.job_id) != job.status:
+            self._states[job.job_id] = job.status
+            self.refresh.start()
 
-    def _build_table(self) -> QTableWidget:
-        table = QTableWidget(0, 6)
-        table.setHorizontalHeaderLabels(
-            ["Video", "Format", "Progress", "Size / Speed", "Status", "Actions"]
+    def _remove(self, key: str) -> None:
+        self.model.remove(key)
+        self._states.pop(key, None)
+        self.refresh.start()
+
+    def _counts(self) -> None:
+        js = self.model.jobs
+        self.stack.setCurrentIndex(int(bool(js)))
+        active = sum(j.status in (JobState.RUNNING, JobState.CANCELLING) for j in js)
+        queued = sum(j.status == JobState.QUEUED for j in js)
+        done = sum(j.status == JobState.DONE for j in js)
+        attention = sum(j.status in (JobState.WARNING, JobState.FAILED) for j in js)
+        verb = "needs" if attention == 1 else "need"
+        self.summary.setText(
+            f"{active} active   ·   {queued} queued   ·   {attention} {verb} attention   ·   {done} completed"
         )
-        table.setAlternatingRowColors(True)
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.verticalHeader().setVisible(False)
-        table.verticalHeader().setDefaultSectionSize(34)
-
-        hdr = table.horizontalHeader()
-        hdr.setSectionResizeMode(_COL_VIDEO, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(_COL_FORMAT, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(_COL_PROGRESS, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(_COL_SIZE_SPEED, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(_COL_STATUS, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(_COL_ACTIONS, QHeaderView.ResizeMode.Fixed)
-        table.setColumnWidth(_COL_FORMAT, 125)
-        table.setColumnWidth(_COL_PROGRESS, 125)
-        table.setColumnWidth(_COL_SIZE_SPEED, 215)
-        table.setColumnWidth(_COL_STATUS, 185)
-        table.setColumnWidth(_COL_ACTIONS, 110)
-        return table
-
-    def _connect_signals(self) -> None:
-        self.batch_btn.clicked.connect(self.batch_add_requested.emit)
-        self.max_spin.valueChanged.connect(self.max_concurrent_changed.emit)
-        self.retry_failed_btn.clicked.connect(self.retry_failed_requested.emit)
-        self.cancel_all_btn.clicked.connect(self.cancel_all_requested.emit)
-        self.clear_done_btn.clicked.connect(self.clear_done_requested.emit)
-
-    def set_max_concurrent(self, value: int) -> None:
-        self.max_spin.blockSignals(True)
-        self.max_spin.setValue(max(MIN_CONCURRENT_DOWNLOADS, min(MAX_CONCURRENT_DOWNLOADS, value)))
-        self.max_spin.blockSignals(False)
-
-    def add_job(self, job: DownloadJob) -> None:
-        row = self.table.rowCount()
-        self.table.insertRow(row)
-        self._row_by_job[job.job_id] = row
-
-        for col in (_COL_VIDEO, _COL_FORMAT, _COL_SIZE_SPEED, _COL_STATUS):
-            item = QTableWidgetItem()
-            if col == _COL_SIZE_SPEED:
-                item.setFont(self._mono_font)
-            self.table.setItem(row, col, item)
-
-        bar = QProgressBar()
-        bar.setProperty("tableBar", True)
-        bar.setRange(0, 100)
-        bar.setValue(0)
-        bar_wrap = QWidget()
-        bar_layout = QHBoxLayout(bar_wrap)
-        bar_layout.setContentsMargins(6, 4, 6, 4)
-        bar_layout.addWidget(bar)
-        self._bar_by_job[job.job_id] = bar
-        self.table.setCellWidget(row, _COL_PROGRESS, bar_wrap)
-
-        self.update_job(job)
-        self._sync_empty_state()
-
-    def update_job(self, job: DownloadJob) -> None:
-        row = self._row_by_job.get(job.job_id)
-        if row is None:
-            return
-        action_key = _actions_state_key(job.status)
-        prev_action_key = self._action_state_by_job.get(job.job_id)
-        prev_status = self._last_status_by_job.get(job.job_id, "")
-        now = time.monotonic()
-        last_paint = self._last_paint_by_job.get(job.job_id, 0.0)
-        p = job.progress
-        same_stage = job.status == prev_status or (
-            job.status.startswith("Downloading") and prev_status.startswith("Downloading")
+        self.clear_btn.setEnabled(any(j.status in (JobState.DONE, JobState.SKIPPED) for j in js))
+        self.retry_all.setVisible(
+            any(j.status == JobState.FAILED and not j.request.captured for j in js)
         )
-        if (
-            prev_action_key == action_key
-            and same_stage
-            and (now - last_paint) < _UI_THROTTLE_SECS
-        ):
+        self.cancel_all.setVisible(active + queued > 1)
+
+    def _menu(self, row: int, point: QPoint) -> None:
+        if row >= len(self.model.jobs):
             return
-        self._last_paint_by_job[job.job_id] = now
-        self._last_status_by_job[job.job_id] = job.status
-
-        title_item = self.table.item(row, _COL_VIDEO)
-        fmt_item = self.table.item(row, _COL_FORMAT)
-        size_item = self.table.item(row, _COL_SIZE_SPEED)
-        status_item = self.table.item(row, _COL_STATUS)
-        if not (title_item and fmt_item and size_item and status_item):
-            return
-
-        if (
-            self._last_title_by_job.get(job.job_id) != job.title
-            or self._last_dest_by_job.get(job.job_id) != job.final_output_path
-        ):
-            self._last_title_by_job[job.job_id] = job.title
-            self._last_dest_by_job[job.job_id] = job.final_output_path
-            title_item.setText(job.title)
-            title_item.setToolTip(f"{job.title}\n{job.request.url}\n-> {job.final_output_path}")
-
-        if self._last_fmt_by_job.get(job.job_id) != job.format_summary:
-            self._last_fmt_by_job[job.job_id] = job.format_summary
-            fmt_item.setText(job.format_summary)
-
-        size_txt = format_bytes(p.downloaded_bytes)
-        if p.total_bytes > 0:
-            size_txt += f" / {format_bytes(p.total_bytes)}"
-        if p.speed_bytes > 0:
-            size_txt += f"  ({format_bytes(p.speed_bytes)}/s)"
-        elif job.elapsed_secs > 0:
-            size_txt += f"  [{format_duration(job.elapsed_secs)}]"
-        size_item.setText(size_txt)
-
-        status_item.setText(job.status)
-        if job.error_message:
-            status_item.setToolTip(job.error_message)
-
-        bar = self._bar_by_job.get(job.job_id)
-        if bar is not None:
-            bar.setValue(round(p.percent))
-
-        if prev_action_key != action_key:
-            self._action_state_by_job[job.job_id] = action_key
-            self.table.setCellWidget(row, _COL_ACTIONS, self._build_actions_widget(job))
-
-    def remove_job(self, job_id: str) -> None:
-        row = self._row_by_job.pop(job_id, None)
-        self._bar_by_job.pop(job_id, None)
-        self._action_state_by_job.pop(job_id, None)
-        self._last_status_by_job.pop(job_id, None)
-        self._last_title_by_job.pop(job_id, None)
-        self._last_dest_by_job.pop(job_id, None)
-        self._last_fmt_by_job.pop(job_id, None)
-        self._last_paint_by_job.pop(job_id, None)
-        if row is None:
-            return
-        self.table.removeRow(row)
-        self._row_by_job = {
-            jid: (idx - 1 if idx > row else idx)
-            for jid, idx in self._row_by_job.items()
-        }
-        self._sync_empty_state()
-
-    def _build_actions_widget(self, job: DownloadJob) -> QWidget:
-        box = QWidget()
-        row_layout = QHBoxLayout(box)
-        row_layout.setContentsMargins(4, 2, 4, 2)
-        row_layout.setSpacing(4)
-
-        is_terminal = job.status in ("Done", "Error", "Cancelled")
-        if not is_terminal:
-            cancel_btn = self._action_btn(CANCEL_SVG, "Cancel download")
-            cancel_btn.clicked.connect(lambda: self.cancel_job_requested.emit(job.job_id))
-            row_layout.addWidget(cancel_btn)
-        else:
-            if job.status in ("Error", "Cancelled"):
-                retry_btn = self._action_btn(RETRY_SVG, "Retry download")
-                retry_btn.clicked.connect(lambda: self.retry_job_requested.emit(job.job_id))
-                row_layout.addWidget(retry_btn)
-            if job.status == "Done":
-                open_btn = self._action_btn(FOLDER_OPEN_SVG, "Open output folder")
-                open_btn.clicked.connect(lambda: self.open_folder_requested.emit(job.job_id))
-                row_layout.addWidget(open_btn)
-            rem_btn = self._action_btn(TRASH_SVG, "Remove from list")
-            rem_btn.clicked.connect(lambda: self.remove_job_requested.emit(job.job_id))
-            row_layout.addWidget(rem_btn)
-
-        row_layout.addStretch(1)
-        return box
-
-    def _action_btn(self, svg: str, tooltip: str) -> QPushButton:
-        btn = QPushButton()
-        btn.setProperty("compact", True)
-        btn.setIcon(svg_icon(svg, "#E6E6E6", 13))
-        btn.setIconSize(QSize(13, 13))
-        btn.setToolTip(tooltip)
-        return btn
-
-    def _sync_empty_state(self) -> None:
-        has_rows = self.table.rowCount() > 0
-        self.empty_label.setVisible(not has_rows)
-        self.table.setVisible(has_rows)
+        job = self.model.jobs[row]
+        actions = [("Details…", "details")]
+        if job.final_output_path:
+            actions.append(("Open containing folder", "folder"))
+            if job.request.target_mode in ("combined", "video", "copy"):
+                actions.append(("Save Windows copy…", "copy"))
+        if job.recovery_dir:
+            actions.append(("Show recovery files", "recover"))
+        if job.status in (JobState.FAILED, JobState.CANCELLED):
+            if job.request.captured:
+                actions.append(("Capture again in Firefox", "capture"))
+            else:
+                actions.extend(
+                    [("Retry", "retry"), ("Choose another folder and retry…", "folder_retry")]
+                )
+        if job.status.terminal:
+            actions.append(("Remove from list", "remove"))
+        elif job.status != JobState.CANCELLING:
+            actions.append(("Cancel download", "cancel"))
+        menu = QMenu(self)
+        for text, verb in actions:
+            menu.addAction(text).setData(verb)
+        selected = menu.exec(point)
+        if selected:
+            self.action.emit(job.job_id, selected.data())
+        menu.deleteLater()

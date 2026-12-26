@@ -1,20 +1,14 @@
 "use strict";
-
-async function checkStatus() {
-  const el = document.getElementById("status");
-  if (!el) return;
-  try {
-    const resp = await fetch("http://127.0.0.1:47892/status");
-    if (resp.ok) {
-      el.textContent = "Listening — click Play on the video tab.";
-      el.className = "status ok";
-      return;
-    }
-  } catch {
-    // Listener is idle.
-  }
-  el.textContent = "Idle — click 'Sniff Stream' in YT-DLP-GUI to start.";
-  el.className = "status idle";
+async function refresh() {
+  const status = document.getElementById("status");
+  const stop = document.getElementById("stop");
+  const allowed = await browser.extension.isAllowedIncognitoAccess();
+  const { active, sent } = await browser.runtime.sendMessage("status");
+  status.className = active ? "status ok" : "status idle";
+  status.textContent = !allowed ? "Allow private windows in about:addons to connect."
+    : !active ? "Ready. Click Sniff Stream in the desktop app."
+    : sent ? "Checking the selected stream…" : "Listening in the private tab opened by the app. Press Play.";
+  stop.hidden = !active;
+  stop.onclick = async () => { await browser.runtime.sendMessage("stop"); await refresh(); };
 }
-
-void checkStatus();
+void refresh();

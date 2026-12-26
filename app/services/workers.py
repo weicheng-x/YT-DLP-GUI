@@ -1,371 +1,238 @@
-"""Qt background worker threads for analysis, downloading, updates, and probing."""
+"""Small Qt adapters for independent operations. Results are read on QThread.finished."""
 
 from __future__ import annotations
 
 import json
-import logging
-import os
-import subprocess
-import time
-import urllib.error
 import urllib.request
-from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QObject, QThread, Signal
 
-from app.constants import (
-    DOWNLOAD_URL_TIMEOUT_SECS,
-    HTTP_USER_AGENT,
-    PROGRESS_EMIT_INTERVAL_SECS,
-    PROGRESS_PREFIX,
-    THUMBNAIL_TIMEOUT_SECS,
-    YTDLP_RELEASE_URL,
-)
+from app.constants import HTTP_USER_AGENT, THUMBNAIL_TIMEOUT_SECS
 from app.core.format_parser import parse_video_info
-from app.core.progress_parser import (
-    apply_aria2_line,
-    apply_progress_payload,
-    detect_destination_path,
-    detect_postprocess_status,
-    detect_stream_stage,
-)
-from app.core.validation import redact_command_for_log
-from app.models import ProgressInfo
+from app.core.media import TextTrack, text_tracks
+from app.core.planner import Tools
+from app.core.validation import redact_text
+from app.models import DownloadRequest, JobResult, JobState, VideoInfo
+from app.services.execution import MediaOperation, probe_file
 from app.services.firefox_env import probe_firefox_env
-from app.services.process_utils import (
-    creation_flags,
-    kill_process_tree,
-    query_tool_version,
-    subprocess_env,
-)
-
-logger = logging.getLogger(__name__)
+from app.services.process_utils import Cancelled, ProcessControl, query_tool_version
+from app.services.updater import install_release
 
 
-class AnalyzeWorker(QThread):
-    """Runs yt-dlp --dump-single-json in a background thread."""
+class OperationWorker(QThread):
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.control = ProcessControl()
+        self.error = ""
 
-    finished_analyze = Signal(object)  # VideoInfo
-    failed = Signal(str)
-    log_line = Signal(str)
+    def cancel(self) -> None:
+        self.control.cancel()
 
-    def __init__(self, cmd: list[str], url: str, parent=None) -> None:
+
+class AnalyzeWorker(OperationWorker):
+    def __init__(
+        self,
+        cmd: list[str],
+        url: str,
+        parent: QObject | None = None,
+        *,
+        generation: int = 0,
+        captured: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.cmd = cmd
         self.url = url
-        self._proc: subprocess.Popen[str] | None = None
-        self._cancelled = False
-
-    def cancel(self) -> None:
-        self._cancelled = True
-        kill_process_tree(self._proc)
+        self.generation = generation
+        self.captured = captured
+        self.info: VideoInfo | None = None
 
     def run(self) -> None:
-        self.log_line.emit(f"$ {redact_command_for_log(self.cmd)}")
         try:
-            self._proc = subprocess.Popen(
-                self.cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creation_flags(),
-                env=subprocess_env(),
-            )
-            stdout, stderr = self._proc.communicate()
-            if self._cancelled:
-                self.failed.emit("Analysis cancelled.")
-                return
-            if self._proc.returncode != 0:
-                err_text = (stderr or stdout or "yt-dlp failed to analyze URL.").strip()
-                self.log_line.emit(err_text)
-                last_line = err_text.splitlines()[-1] if err_text.splitlines() else err_text
-                self.failed.emit(last_line)
-                return
-
-            raw = stdout.strip()
-            json_start = raw.find("{")
-            if json_start == -1:
-                self.failed.emit("No metadata returned by yt-dlp.")
-                return
-            data = json.loads(raw[json_start:])
+            raw = self.control.run(self.cmd, timeout=120, private_link=self.captured)
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise TypeError("No video metadata was returned.")
             info = parse_video_info(self.url, data)
-            self.log_line.emit(
-                f"Analyzed: {info.title} "
-                f"({len(info.video_formats)} video, {len(info.audio_formats)} audio, "
-                f"{len(info.subtitles)} subs)"
-            )
-            self.finished_analyze.emit(info)
+            if not (
+                info.video_formats or info.audio_formats or info.subtitles or info.raw_json.get("url")
+            ):
+                raise ValueError("No playable streams or subtitles were found.")
+            self.info = info
+            # A full extractor response contains expiring links and can be many MB.
+            self.info.raw_json = {"id": self.info.raw_json.get("id")}
+            if self.captured:
+                self.info.raw_json = {}
+                self.info.thumbnail_url = ""
+        except Cancelled:
+            self.error = "Analysis cancelled."
         except FileNotFoundError:
-            self.failed.emit("yt-dlp executable not found. Check Options -> Executable Paths.")
-        except json.JSONDecodeError as exc:
-            self.failed.emit(f"Failed to parse yt-dlp JSON output: {exc}")
-        except (OSError, subprocess.SubprocessError) as exc:
-            self.failed.emit(str(exc))
+            self.error = "Select yt-dlp in Settings → Tools."
+        except json.JSONDecodeError:
+            self.error = "yt-dlp returned unreadable video details. Check for a tool update."
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            OverflowError,
+            IndexError,
+        ) as exc:
+            self.error = (
+                "The captured stream could not be opened. Play the video in Firefox and capture again."
+                if self.captured
+                else redact_text(str(exc)) or "No video details were found."
+            )
+        finally:
+            self.cmd = []
+            self.url = ""
 
 
-class DownloadWorker(QThread):
-    """Runs a single yt-dlp download command and emits live progress updates."""
-
-    progress_updated = Signal(str, object)  # job_id, ProgressInfo
-    destination_detected = Signal(str, str)  # job_id, path
+class DownloadWorker(OperationWorker):
+    progress_updated = Signal(str, int, object)
+    conflict = Signal(object)
     log_line = Signal(str)
-    finished_download = Signal(str, bool, str)  # job_id, ok, message
 
     def __init__(
-        self,
-        job_id: str,
-        cmd: list[str],
-        downloader_name: str = "Native",
-        parent=None,
+        self, job_id: str, attempt: int, request: DownloadRequest, tools: Tools, parent: QObject
     ) -> None:
         super().__init__(parent)
         self.job_id = job_id
-        self.cmd = cmd
-        self.downloader_name = downloader_name
-        self._proc: subprocess.Popen[str] | None = None
-        self._cancelled = False
-        self._completed_streams = 0
-        self._stream_finished = False
-        self._last_progress_emit = 0.0
-
-    def cancel(self) -> None:
-        self._cancelled = True
-        kill_process_tree(self._proc)
-
-    def _consume_line(self, line: str, progress: ProgressInfo) -> str | None:
-        if line.startswith(PROGRESS_PREFIX):
-            apply_progress_payload(line[len(PROGRESS_PREFIX):], progress)
-            if progress.status == "Finalizing...":
-                self._stream_finished = True
-            now = time.monotonic()
-            if (
-                progress.status == "Finalizing..."
-                or progress.percent >= 100.0
-                or (now - self._last_progress_emit) >= PROGRESS_EMIT_INTERVAL_SECS
-            ):
-                self._last_progress_emit = now
-                self.progress_updated.emit(self.job_id, replace(progress))
-            return None
-
-        self.log_line.emit(line)
-        dest = detect_destination_path(line)
-        if dest:
-            self.destination_detected.emit(self.job_id, dest)
-            if "[download]" in line:
-                if self._stream_finished:
-                    self._completed_streams += 1
-                    self._stream_finished = False
-                    progress.downloaded_bytes = 0.0
-                    progress.total_bytes = 0.0
-                    progress.percent = 0.0
-                progress.stream_stage = detect_stream_stage(dest, self._completed_streams)
-
-        stage_status = detect_postprocess_status(line)
-        if stage_status:
-            progress.status = stage_status
-            progress.speed_bytes = 0.0
-            self._last_progress_emit = time.monotonic()
-            self.progress_updated.emit(self.job_id, replace(progress))
-        elif self.downloader_name.lower() == "aria2c" and apply_aria2_line(line, progress):
-            now = time.monotonic()
-            if (
-                progress.percent >= 100.0
-                or (now - self._last_progress_emit) >= PROGRESS_EMIT_INTERVAL_SECS
-            ):
-                self._last_progress_emit = now
-                self.progress_updated.emit(self.job_id, replace(progress))
-
-        if line.startswith("ERROR:"):
-            return line
-        return None
-
-    def _finalize(self, code: int, last_error: str, progress: ProgressInfo) -> None:
-        if self._cancelled:
-            progress.status = "Cancelled"
-            self.progress_updated.emit(self.job_id, replace(progress))
-            self.finished_download.emit(self.job_id, False, "Download cancelled.")
-        elif code == 0:
-            if progress.total_bytes > 0:
-                progress.downloaded_bytes = progress.total_bytes
-            progress.percent = 100.0
-            progress.status = "Done"
-            self.progress_updated.emit(self.job_id, replace(progress))
-            self.finished_download.emit(self.job_id, True, "Done")
-        else:
-            progress.status = "Error"
-            self.progress_updated.emit(self.job_id, replace(progress))
-            msg = last_error or f"yt-dlp exited with code {code}"
-            self.finished_download.emit(self.job_id, False, msg)
+        self.attempt = attempt
+        self.request: DownloadRequest | None = request
+        self.tools = tools
+        self.result = JobResult(JobState.FAILED, "The worker stopped before saving a file.")
 
     def run(self) -> None:
-        self._completed_streams = 0
-        self._stream_finished = False
-        self._last_progress_emit = 0.0
-        self.log_line.emit(f"[{self.job_id}] $ {redact_command_for_log(self.cmd)}")
-        progress = ProgressInfo(downloader=self.downloader_name, status="Starting...")
-        self.progress_updated.emit(self.job_id, replace(progress))
-
-        try:
-            self._proc = subprocess.Popen(
-                self.cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=creation_flags(),
-                env=subprocess_env(),
-            )
-            assert self._proc.stdout is not None
-            last_error = ""
-            for raw_line in self._proc.stdout:
-                if self._cancelled:
-                    break
-                line = raw_line.strip()
-                if not line:
-                    continue
-                err = self._consume_line(line, progress)
-                if err:
-                    last_error = err
-            code = self._proc.wait()
-            self._finalize(code, last_error, progress)
-        except FileNotFoundError:
-            progress.status = "Error"
-            self.progress_updated.emit(self.job_id, replace(progress))
-            self.finished_download.emit(self.job_id, False, "yt-dlp executable not found.")
-        except (OSError, subprocess.SubprocessError) as exc:
-            progress.status = "Error"
-            self.progress_updated.emit(self.job_id, replace(progress))
-            self.finished_download.emit(self.job_id, False, str(exc))
-
-
-class UpdateWorker(QThread):
-    """Updates yt-dlp via -U or downloads official standalone release when pip-managed."""
-
-    log_line = Signal(str)
-    finished_update = Signal(bool, str)
-
-    def __init__(self, ytdlp_exe: str, managed_dir: Path, parent=None) -> None:
-        super().__init__(parent)
-        self.ytdlp_exe = ytdlp_exe
-        self.managed_dir = managed_dir
-
-    def _download_standalone_release(self) -> tuple[bool, str]:
-        self.managed_dir.mkdir(parents=True, exist_ok=True)
-        fname = "yt-dlp.exe" if os.name == "nt" else "yt-dlp"
-        dest = self.managed_dir / fname
-        tmp = self.managed_dir / f"{fname}.part"
-        self.log_line.emit(f"Downloading latest standalone yt-dlp to {dest} ...")
-        req = urllib.request.Request(
-            YTDLP_RELEASE_URL,
-            headers={"User-Agent": HTTP_USER_AGENT},
+        assert self.request is not None
+        op = MediaOperation(
+            self.request,
+            self.tools,
+            self.control,
+            lambda p: self.progress_updated.emit(self.job_id, self.attempt, p),
+            self.log_line.emit,
+            self.conflict.emit,
         )
-        with (
-            urllib.request.urlopen(req, timeout=DOWNLOAD_URL_TIMEOUT_SECS) as resp,
-            open(tmp, "wb") as fh,
-        ):
-            while chunk := resp.read(65536):
-                fh.write(chunk)
-        tmp.replace(dest)
-        if os.name != "nt":
-            dest.chmod(0o755)
-        ver = query_tool_version(str(dest), "--version")
-        msg = f"Installed standalone yt-dlp ({ver})" if ver else "Installed standalone yt-dlp."
-        self.log_line.emit(msg)
-        return True, msg
+        self.result = op.run()
+        self.request = None
+
+
+class TrackProbeWorker(OperationWorker):
+    def __init__(self, ffprobe: str, source: Path, parent: QObject) -> None:
+        super().__init__(parent)
+        self.source = source
+        self.ffprobe = ffprobe
+        self.tracks: list[TextTrack] = []
 
     def run(self) -> None:
         try:
-            if not self.ytdlp_exe:
-                ok, msg = self._download_standalone_release()
-                self.finished_update.emit(ok, msg)
-                return
-            cmd = [self.ytdlp_exe, "-U"]
-            self.log_line.emit(f"$ {' '.join(cmd)}")
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creation_flags(),
-                env=subprocess_env(),
-            )
-            assert proc.stdout is not None
-            lines = [raw.strip() for raw in proc.stdout if raw.strip()]
-            for line in lines:
-                self.log_line.emit(line)
-            code = proc.wait()
-            combined = "\n".join(lines).lower()
-            if "installed yt-dlp with pip" in combined or "use that to update" in combined:
-                self.log_line.emit(
-                    "Detected pip-installed yt-dlp; downloading official standalone yt-dlp instead..."
-                )
-                ok, msg = self._download_standalone_release()
-                self.finished_update.emit(ok, msg)
-                return
-            summary = lines[-1] if lines else ("Updated." if code == 0 else f"Exit code {code}")
-            self.finished_update.emit(code == 0, summary)
-        except (OSError, subprocess.SubprocessError, urllib.error.URLError) as exc:
-            self.finished_update.emit(False, str(exc))
+            data = probe_file(self.ffprobe, self.source, self.control)
+            if not any(
+                s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")
+                for s in data["streams"]
+            ):
+                raise ValueError("Select a file with video.")
+            self.tracks = text_tracks(data)
+        except Cancelled:
+            pass
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            OverflowError,
+            IndexError,
+        ) as exc:
+            self.error = redact_text(str(exc)) or "Could not read the video."
 
 
-class ThumbnailLoader(QThread):
-    """Fetches thumbnail image bytes asynchronously with request_id guard."""
+class UpdateWorker(OperationWorker):
+    def __init__(self, managed_dir: Path, parent: QObject) -> None:
+        super().__init__(parent)
+        self.managed_dir = managed_dir
+        self.path = ""
+        self.version = ""
+
+    def run(self) -> None:
+        try:
+            path, self.version = install_release(self.managed_dir, self.control)
+            self.path = str(path)
+        except Cancelled:
+            self.error = "Update cancelled."
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            OverflowError,
+            IndexError,
+        ) as exc:
+            self.error = redact_text(str(exc)) or "Could not install yt-dlp."
+
+
+class ThumbnailLoader(OperationWorker):
+    """Limit the preview size and keep request URLs out of diagnostics."""
 
     loaded = Signal(int, bytes)
+    MAX_BYTES = 5 * 1024 * 1024
 
-    def __init__(self, request_id: int, url: str, parent=None) -> None:
+    def __init__(self, request_id: int, url: str, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.request_id = request_id
         self.url = url
 
     def run(self) -> None:
-        if not self.url:
-            return
         try:
+            self.control.check()
+            if urlsplit(self.url).scheme not in ("http", "https"):
+                return
             req = urllib.request.Request(self.url, headers={"User-Agent": HTTP_USER_AGENT})
-            with urllib.request.urlopen(req, timeout=THUMBNAIL_TIMEOUT_SECS) as resp:
-                data = resp.read()
-                if data:
-                    self.loaded.emit(self.request_id, data)
-        except (OSError, urllib.error.URLError) as exc:
-            logger.debug("Thumbnail download failed for %s: %s", self.url, exc)
+            with urllib.request.urlopen(req, timeout=THUMBNAIL_TIMEOUT_SECS) as response:
+                if not response.headers.get_content_type().startswith("image/"):
+                    return
+                buf = bytearray()
+                while chunk := response.read(65536):
+                    self.control.check()
+                    buf.extend(chunk)
+                    if len(buf) > self.MAX_BYTES:
+                        return
+                if buf:
+                    self.loaded.emit(self.request_id, bytes(buf))
+        except (Cancelled, OSError, ValueError):
+            pass
+        finally:
+            self.url = ""
 
 
-class ToolProbeWorker(QThread):
-    """Probes yt-dlp, ffmpeg, and aria2c paths and versions off the UI thread."""
+class ToolProbeWorker(OperationWorker):
+    probed = Signal(object)
 
-    probed = Signal(object)  # dict[str, tuple[str, str]]
-
-    def __init__(self, ytdlp: str, ffmpeg: str, aria2c: str, parent=None) -> None:
+    def __init__(self, tools: Tools, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self.ytdlp = ytdlp
-        self.ffmpeg = ffmpeg
-        self.aria2c = aria2c
+        self.tools = tools
 
     def run(self) -> None:
-        results = {
-            "ytdlp": (self.ytdlp, query_tool_version(self.ytdlp, "--version")),
-            "ffmpeg": (self.ffmpeg, query_tool_version(self.ffmpeg, "-version")),
-            "aria2c": (self.aria2c, ""),
-        }
+        results = {}
+        for key in ("ytdlp", "ffmpeg", "ffprobe", "aria2c"):
+            if self.control.stopped.is_set():
+                return
+            exe = getattr(self.tools, key)
+            arg = "-version" if key in ("ffmpeg", "ffprobe") else "--version"
+            results[key] = (exe, query_tool_version(exe, arg, name=key))
         self.probed.emit(results)
 
 
-class FirefoxProbeWorker(QThread):
-    """Probes curl_cffi impersonation support and Firefox cookie DB lock state."""
+class FirefoxProbeWorker(OperationWorker):
+    probed = Signal(object)
 
-    probed = Signal(object)  # FirefoxEnvStatus
-
-    def __init__(self, ytdlp_exe: str, parent=None) -> None:
+    def __init__(self, ytdlp_exe: str, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.ytdlp_exe = ytdlp_exe
 
     def run(self) -> None:
-        self.probed.emit(probe_firefox_env(self.ytdlp_exe))
+        if not self.control.stopped.is_set():
+            self.probed.emit(probe_firefox_env(self.ytdlp_exe))

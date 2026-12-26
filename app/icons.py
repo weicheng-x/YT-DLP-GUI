@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QByteArray, QSize, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
@@ -25,22 +27,8 @@ def svg_icon(svg_body: str, color: str = "#E6E6E6", size: int = 18) -> QIcon:
 
 
 def app_icon() -> QIcon:
-    """Render the application window badge icon."""
-    svg_xml = """
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-      <rect x="2" y="2" width="60" height="60" rx="10" fill="#1E1E1E" stroke="#3E3E42" stroke-width="3"/>
-      <rect x="10" y="10" width="44" height="18" rx="4" fill="#D93025"/>
-      <text x="32" y="23" text-anchor="middle" font-family="Segoe UI, Arial" font-weight="800" font-size="13" fill="#FFFFFF">yt-dlp</text>
-      <text x="32" y="49" text-anchor="middle" font-family="Segoe UI, Arial" font-weight="800" font-size="18" fill="#4EC9B0">GUI</text>
-    </svg>
-    """
-    renderer = QSvgRenderer(QByteArray(svg_xml.encode("utf-8")))
-    pixmap = QPixmap(64, 64)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    renderer.render(painter)
-    painter.end()
-    return QIcon(pixmap)
+    """Use the same vector source as the Windows executable icon."""
+    return QIcon(str(Path(__file__).with_name("assets") / "app.svg"))
 
 
 SEARCH_SVG = '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>'
@@ -56,3 +44,12 @@ TRASH_SVG = '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2
 CANCEL_SVG = '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>'
 RADAR_SVG = '<path d="M12 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M7.76 16.24a6 6 0 0 1 0 -8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M4.93 19.07a10 10 0 0 1 0 -14.14"/>'
 SHIELD_SVG = '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>'
+FILE_SVG = (
+    '<path d="M14 2H5a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2V8z M14 2v6h6 M10 12l4 3-4 3z"/>'
+)
+CAPTION_SVG = '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 12h2m4 0h6M6 16h7m3 0h2"/>'
+PEN_SVG = '<path d="M15 5l4 4M3 21l5-1L21 7q2-2-1-4t-4 0L4 16Z"/>'
+LINK_SVG = '<path d="M9 14l6-5M7 8L5 10a5 5 0 0 0 7 7l3-3M17 16l2-2a5 5 0 0 0-7-7L9 10"/>'
+RIGHT_SVG = '<path d="M9 5l7 7-7 7"/>'
+DOWN_SVG = '<path d="M5 9l7 7 7-7"/>'
+MORE_SVG = '<path stroke-width="4" d="M4 12h.1M12 12h.1M20 12h.1"/>'

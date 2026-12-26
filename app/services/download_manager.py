@@ -1,69 +1,57 @@
-"""Concurrent download queue manager coordinating multiple DownloadWorkers."""
+"""Own the queue on the GUI thread. Workers only report progress and an attempt result."""
 
 from __future__ import annotations
 
+import time
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 from app.constants import (
     DEFAULT_CONCURRENT_DOWNLOADS,
     MAX_CONCURRENT_DOWNLOADS,
     MIN_CONCURRENT_DOWNLOADS,
 )
-from app.core.command_builder import build_download_command
-from app.core.validation import deduplicate_path
-from app.models import DownloadJob, DownloadRequest, ProgressInfo
+from app.core.planner import Tools, describe
+from app.core.validation import redact_text, safe_origin
+from app.models import DownloadJob, DownloadRequest, JobResult, JobState, ProgressInfo
+from app.services.output import Conflict
 from app.services.workers import DownloadWorker
-
-_TERMINAL_STATUSES = frozenset({"Done", "Error", "Cancelled"})
-
-
-@dataclass
-class _ToolPaths:
-    ytdlp: str
-    ffmpeg: str
-    aria2c: str
 
 
 class DownloadManager(QObject):
-    """Schedules and executes up to max_concurrent downloads simultaneously."""
-
-    job_added = Signal(object)  # DownloadJob
-    job_updated = Signal(object)  # DownloadJob
-    job_removed = Signal(str)  # job_id
-    active_count_changed = Signal(int, int)  # active_count, queued_count
+    job_added = Signal(object)
+    job_updated = Signal(object)
+    job_removed = Signal(str)
+    active_count_changed = Signal(int, int)
     log_line = Signal(str)
 
     def __init__(
-        self,
-        max_concurrent: int = DEFAULT_CONCURRENT_DOWNLOADS,
-        parent: QObject | None = None,
+        self, max_concurrent: int = DEFAULT_CONCURRENT_DOWNLOADS, parent: QObject | None = None
     ) -> None:
         super().__init__(parent)
-        self._max_concurrent = max(
-            MIN_CONCURRENT_DOWNLOADS, min(MAX_CONCURRENT_DOWNLOADS, max_concurrent)
-        )
         self._seq = 0
         self._jobs: dict[str, DownloadJob] = {}
-        self._job_tools: dict[str, _ToolPaths] = {}
+        self._job_tools: dict[str, Tools] = {}
         self._queue: deque[str] = deque()
         self._active_workers: dict[str, DownloadWorker] = {}
-
-        self._ticker = QTimer(self)
-        self._ticker.setInterval(1000)
-        self._ticker.timeout.connect(self._tick_elapsed)
+        self._started: dict[str, float] = {}
+        self._closing = False
+        self.on_conflict: Callable[[Conflict], None] | None = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick_elapsed)
+        self.set_max_concurrent(max_concurrent)
 
     @property
     def max_concurrent(self) -> int:
-        return self._max_concurrent
+        return self._limit
 
     def set_max_concurrent(self, limit: int) -> None:
-        self._max_concurrent = max(
-            MIN_CONCURRENT_DOWNLOADS, min(MAX_CONCURRENT_DOWNLOADS, limit)
-        )
+        self._limit = max(MIN_CONCURRENT_DOWNLOADS, min(MAX_CONCURRENT_DOWNLOADS, limit))
         self._pump_queue()
 
     def jobs_list(self) -> list[DownloadJob]:
@@ -73,16 +61,32 @@ class DownloadManager(QObject):
         return self._jobs.get(job_id)
 
     def has_active_jobs(self) -> bool:
-        return bool(self._active_workers) or bool(self._queue)
+        return bool(self._active_workers or self._queue)
 
-    def _reserved_output_paths(self) -> set[Path]:
-        reserved: set[Path] = set()
-        for job in self._jobs.values():
-            if job.status not in _TERMINAL_STATUSES:
-                p = Path(job.request.output_path)
-                if p.suffix:
-                    reserved.add(p)
-        return reserved
+    def _reserve(self, req: DownloadRequest) -> DownloadRequest:
+        # Deduplicate named in-flight targets without blocking on network drives.
+        # Publication also checks the actual names, including every sidecar.
+        if req.is_folder or req.collision != "keep":
+            return req
+        keys = set(self._active_workers).union(self._queue)
+        reserved = {
+            Path(self._jobs[k].request.output_path).absolute()
+            for k in keys
+            if not self._jobs[k].request.is_folder
+        }
+        path = Path(req.output_path)
+        target = path
+        i = 0
+        while target.absolute() in reserved:
+            i += 1
+            target = path.with_name(f"{path.stem} ({i}){path.suffix}")
+        return replace(req, output_path=str(target))
+
+    def submit(self, req: DownloadRequest, title: str, tools: Tools) -> DownloadJob:
+        tools.check(req)
+        return self.enqueue(
+            req, title, describe(req), tools.ytdlp, tools.ffmpeg, tools.aria2c, tools.ffprobe
+        )
 
     def enqueue(
         self,
@@ -92,34 +96,54 @@ class DownloadManager(QObject):
         ytdlp_exe: str,
         ffmpeg_exe: str = "",
         aria2c_exe: str = "",
+        ffprobe_exe: str = "",
     ) -> DownloadJob:
-        """Create a DownloadJob, deduplicate file targets, and start if a slot is free."""
+        if self._closing:
+            raise ValueError("The queue is shutting down.")
         self._seq += 1
-        job_id = f"job-{self._seq}"
-
-        out_path = Path(request.output_path)
-        if out_path.suffix:
-            reserved = self._reserved_output_paths()
-            if (not request.force_overwrite) or (out_path.resolve() in {p.resolve() for p in reserved}):
-                deduped = deduplicate_path(out_path, reserved=reserved)
-                request.output_path = str(deduped)
-
-        downloader_name = "aria2c" if (request.use_aria2c and aria2c_exe) else "Native"
-        job = DownloadJob(
-            job_id=job_id,
-            request=request,
-            title=title or request.title_hint or request.url,
-            format_summary=format_summary,
-            status="Queued",
-            progress=ProgressInfo(downloader=downloader_name, status="Queued"),
-            final_output_path=request.output_path,
+        key = f"job-{self._seq}"
+        req = self._reserve(request)
+        label = (
+            title
+            or req.title_hint
+            or (Path(req.url).name if req.mode == "copy" else safe_origin(req.source_page or req.url))
         )
-        self._jobs[job_id] = job
-        self._job_tools[job_id] = _ToolPaths(ytdlp=ytdlp_exe, ffmpeg=ffmpeg_exe, aria2c=aria2c_exe)
-        self._queue.append(job_id)
+        job = DownloadJob(
+            key, req, redact_text(label), format_summary, progress=ProgressInfo(status="Queued")
+        )
+        self._jobs[key] = job
+        self._job_tools[key] = Tools(ytdlp_exe, ffmpeg_exe, ffprobe_exe, aria2c_exe)
+        self._queue.append(key)
         self.job_added.emit(job)
         self._pump_queue()
         return job
+
+    def retry(self, job_id: str, tools: Tools, folder: str = "") -> bool:
+        job = self.get_job(job_id)
+        if (
+            self._closing
+            or not job
+            or job.request.captured
+            or job.status not in (JobState.FAILED, JobState.CANCELLED)
+        ):
+            return False
+        req = job.request
+        if folder:
+            dest = Path(folder)
+            if not req.is_folder:
+                dest /= Path(req.output_path).name
+            req = replace(req, output_path=str(dest))
+        job.request = self._reserve(req)
+        job.status = JobState.QUEUED
+        job.elapsed_secs = 0
+        job.error_message = job.final_output_path = job.recovery_dir = ""
+        job.artifacts = ()
+        job.progress = ProgressInfo(status="Queued")
+        self._job_tools[job_id] = tools
+        self._queue.append(job_id)
+        self.job_updated.emit(job)
+        self._pump_queue()
+        return True
 
     def retry_job(
         self,
@@ -127,150 +151,129 @@ class DownloadManager(QObject):
         ytdlp_exe: str,
         ffmpeg_exe: str = "",
         aria2c_exe: str = "",
+        ffprobe_exe: str = "",
     ) -> bool:
-        """Re-queue a failed or cancelled job."""
-        job = self._jobs.get(job_id)
-        if job is None or job.status not in ("Error", "Cancelled"):
-            return False
-        downloader_name = "aria2c" if (job.request.use_aria2c and aria2c_exe) else "Native"
-        job.status = "Queued"
-        job.elapsed_secs = 0
-        job.error_message = ""
-        job.progress = ProgressInfo(downloader=downloader_name, status="Queued")
-        self._job_tools[job_id] = _ToolPaths(ytdlp=ytdlp_exe, ffmpeg=ffmpeg_exe, aria2c=aria2c_exe)
-        self._queue.append(job_id)
-        self.job_updated.emit(job)
-        self._pump_queue()
-        return True
+        return self.retry(job_id, Tools(ytdlp_exe, ffmpeg_exe, ffprobe_exe, aria2c_exe))
+
+    def retry_failed(self, tools: Tools) -> int:
+        return sum(self.retry(j.job_id, tools) for j in self.jobs_list() if j.status == JobState.FAILED)
 
     def cancel_job(self, job_id: str) -> None:
-        """Cancel a queued or active download job."""
         if job_id in self._queue:
             self._queue.remove(job_id)
-            job = self._jobs.get(job_id)
-            if job:
-                job.status = "Cancelled"
-                job.progress.status = "Cancelled"
-                self.job_updated.emit(job)
+            self._finish(self._jobs[job_id], JobResult(JobState.CANCELLED, "Cancelled"))
             self._emit_counts()
-            return
-        worker = self._active_workers.get(job_id)
-        if worker:
-            worker.cancel()
+        elif job_id in self._active_workers:
+            job = self._jobs[job_id]
+            if job.status != JobState.CANCELLING:
+                job.status = JobState.CANCELLING
+                self._active_workers[job_id].cancel()
+                self.job_updated.emit(job)
 
     def cancel_all(self) -> None:
-        """Cancel all queued and running downloads."""
-        for jid in list(self._queue):
-            self.cancel_job(jid)
-        for worker in list(self._active_workers.values()):
-            worker.cancel()
+        for key in [*self._queue, *self._active_workers]:
+            self.cancel_job(key)
 
     def remove_job(self, job_id: str) -> None:
-        """Remove a non-active job from the queue list."""
-        if job_id in self._active_workers:
-            return
-        if job_id in self._queue:
-            self._queue.remove(job_id)
-        if job_id in self._jobs:
-            self._jobs.pop(job_id, None)
+        job = self.get_job(job_id)
+        if job and job.status.terminal:
+            del self._jobs[job_id]
             self._job_tools.pop(job_id, None)
             self.job_removed.emit(job_id)
-            self._emit_counts()
 
     def clear_finished(self) -> None:
-        """Remove all Done, Error, and Cancelled jobs."""
-        finished_ids = [
-            jid for jid, job in self._jobs.items() if job.status in _TERMINAL_STATUSES
-        ]
-        for jid in finished_ids:
-            self._jobs.pop(jid, None)
-            self._job_tools.pop(jid, None)
-            self.job_removed.emit(jid)
-        self._emit_counts()
+        for job in self.jobs_list():
+            if job.status in (JobState.DONE, JobState.SKIPPED):
+                self.remove_job(job.job_id)
 
     def shutdown(self) -> None:
-        """Cancel all active workers and wait briefly on application exit."""
+        self._closing = True
         self.cancel_all()
-        self._ticker.stop()
-        for worker in list(self._active_workers.values()):
-            if worker.isRunning():
-                worker.wait(2000)
 
     def _pump_queue(self) -> None:
-        while self._queue and len(self._active_workers) < self._max_concurrent:
-            job_id = self._queue.popleft()
-            self._start_job(job_id)
-        if self._active_workers and not self._ticker.isActive():
-            self._ticker.start()
-        elif not self._active_workers and self._ticker.isActive():
-            self._ticker.stop()
+        while self._queue and len(self._active_workers) < self._limit and not self._closing:
+            self._start_job(self._queue.popleft())
         self._emit_counts()
 
-    def _start_job(self, job_id: str) -> None:
-        job = self._jobs.get(job_id)
-        tools = self._job_tools.get(job_id)
-        if not job or not tools:
-            return
-        use_aria2c = job.request.use_aria2c and bool(tools.aria2c)
-        dl_name = "aria2c" if use_aria2c else "Native"
-        cmd = build_download_command(
-            tools.ytdlp,
-            job.request,
-            ffmpeg_exe=tools.ffmpeg,
-            aria2c_exe=tools.aria2c,
-        )
-        job.status = "Starting..."
-        job.progress = ProgressInfo(downloader=dl_name, status="Starting...")
-        self.job_updated.emit(job)
-
-        worker = DownloadWorker(job_id, cmd, downloader_name=dl_name, parent=self)
+    def _start_job(self, key: str) -> None:
+        job = self._jobs[key]
+        job.attempt += 1
+        job.status = JobState.RUNNING
+        job.progress.status = "Starting"
+        self._started[key] = time.monotonic()
+        worker = DownloadWorker(key, job.attempt, job.request, self._job_tools[key], self)
+        self._active_workers[key] = worker
         worker.progress_updated.connect(self._on_worker_progress)
-        worker.destination_detected.connect(self._on_worker_destination)
+        worker.conflict.connect(self._on_conflict)
         worker.log_line.connect(self.log_line)
-        worker.finished_download.connect(self._on_worker_finished)
-        self._active_workers[job_id] = worker
+        worker.finished.connect(self._on_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        self.job_updated.emit(job)
         worker.start()
 
-    def _on_worker_progress(self, job_id: str, progress: ProgressInfo) -> None:
-        job = self._jobs.get(job_id)
-        if not job:
+    @Slot(object)
+    def _on_conflict(self, conflict: Conflict) -> None:
+        worker = self.sender()
+        if (
+            self._closing
+            or not isinstance(worker, DownloadWorker)
+            or worker.control.stopped.is_set()
+            or not self.on_conflict
+        ):
+            conflict.answer = "keep"
+            conflict.resolved.set()
             return
-        job.progress = progress
-        if progress.status not in _TERMINAL_STATUSES:
-            job.status = progress.status
-        self.job_updated.emit(job)
+        self.on_conflict(conflict)
 
-    def _on_worker_destination(self, job_id: str, path: str) -> None:
-        job = self._jobs.get(job_id)
-        if not job:
-            return
-        job.final_output_path = path
-        self.job_updated.emit(job)
-
-    def _on_worker_finished(self, job_id: str, ok: bool, message: str) -> None:
-        self._active_workers.pop(job_id, None)
-        job = self._jobs.get(job_id)
-        if job:
-            if ok:
-                job.status = "Done"
-                job.progress.status = "Done"
-                job.progress.percent = 100.0
-            elif "cancel" in message.lower():
-                job.status = "Cancelled"
-                job.progress.status = "Cancelled"
-            else:
-                job.status = "Error"
-                job.progress.status = "Error"
-                job.error_message = message
+    @Slot(str, int, object)
+    def _on_worker_progress(self, job_id: str, attempt: int, progress: ProgressInfo) -> None:
+        job = self.get_job(job_id)
+        if job and job.attempt == attempt and job.status == JobState.RUNNING:
+            job.progress = progress
             self.job_updated.emit(job)
+
+    @Slot()
+    def _on_worker_finished(self) -> None:
+        worker = self.sender()
+        if isinstance(worker, DownloadWorker) and self._active_workers.get(worker.job_id) is worker:
+            self._complete_attempt(worker.job_id, worker.attempt, worker.result)
+
+    def _complete_attempt(self, key: str, attempt: int, result: JobResult) -> None:
+        job = self.get_job(key)
+        if not job or key not in self._active_workers or attempt != job.attempt:
+            return
+        self._active_workers.pop(key)
+        self._started.pop(key, None)
+        self._finish(job, result)
         self._pump_queue()
 
+    def _finish(self, job: DownloadJob, result: JobResult) -> None:
+        self._job_tools.pop(job.job_id, None)
+        job.status = result.state
+        job.artifacts = result.files
+        job.final_output_path = result.files[0] if result.files else ""
+        job.error_message = (
+            result.message
+            if result.state in (JobState.WARNING, JobState.FAILED, JobState.SKIPPED)
+            else ""
+        )
+        job.recovery_dir = result.recovery_dir
+        job.progress.speed_bytes = 0
+        if job.request.captured:
+            job.request = replace(
+                job.request, url="", custom_referer="", arguments=(), extra_args="", proxy=""
+            )
+        self.job_updated.emit(job)
+
     def _tick_elapsed(self) -> None:
-        for job_id in list(self._active_workers.keys()):
-            job = self._jobs.get(job_id)
-            if job:
-                job.elapsed_secs += 1
-                self.job_updated.emit(job)
+        for key, start in list(self._started.items()):
+            job = self._jobs[key]
+            job.elapsed_secs = int(time.monotonic() - start)
+            self.job_updated.emit(job)
 
     def _emit_counts(self) -> None:
+        if self._active_workers and not self._timer.isActive():
+            self._timer.start()
+        elif not self._active_workers:
+            self._timer.stop()
         self.active_count_changed.emit(len(self._active_workers), len(self._queue))

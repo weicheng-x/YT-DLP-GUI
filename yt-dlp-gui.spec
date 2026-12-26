@@ -1,8 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
 from pathlib import Path
 
 ROOT = Path(SPECPATH)
+sys.path.insert(0, str(ROOT))
+from tools.windows_resources import render_icon, version_info
+
+icon = render_icon(ROOT / "app" / "assets" / "app.svg", Path(workpath) / "app.ico")
 
 EXCLUDED_MODULES = [
     "playwright",
@@ -69,7 +74,6 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(ROOT / "app" / "assets" / "*.svg"), "app/assets"),
-        (str(ROOT / "app" / "assets" / "app.ico"), "app/assets"),
     ],
     hiddenimports=[
         "PySide6.QtCore",
@@ -106,5 +110,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(ROOT / "app" / "assets" / "app.ico"),
+    icon=icon,
+    version=version_info(),
 )

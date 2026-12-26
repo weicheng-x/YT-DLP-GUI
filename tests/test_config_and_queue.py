@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication
 
 from app.config import AppConfig
-from app.models import DownloadRequest
+from app.models import DownloadRequest, JobResult, JobState
 from app.services.download_manager import DownloadManager
 
 
@@ -28,7 +28,8 @@ def test_app_config_default_output_dir_is_empty_and_resolves_dynamically(tmp_pat
         assert loaded.use_temp_dir is True
         assert Path(loaded.resolved_temp_dir()).name == "yt-dlp-gui"
         assert loaded.concurrent_fragments == 8
-        assert loaded.preferred_sub_langs == "all,-live_chat"
+        assert loaded.preferred_sub_langs == "auto"
+        assert loaded.caption_mode == "windows"
 
 
 def test_app_config_migrates_legacy_en_only_sub_langs_once(tmp_path: Path) -> None:
@@ -40,7 +41,7 @@ def test_app_config_migrates_legacy_en_only_sub_langs_once(tmp_path: Path) -> No
     with patch.object(AppConfig, "config_file_path", return_value=cfg_path):
         migrated = AppConfig.load()
         assert migrated.preferred_sub_langs == "all,-live_chat"
-        assert migrated.config_version == 2
+        assert migrated.config_version == 3
 
     cfg_path.write_text(
         json.dumps({"config_version": 2, "preferred_sub_langs": "en.*,en"}),
@@ -60,7 +61,7 @@ def test_app_config_handles_corrupted_json(tmp_path: Path) -> None:
 
 
 def test_download_manager_concurrency_deduplication_and_cancel(tmp_path: Path) -> None:
-    app = QCoreApplication.instance() or QCoreApplication([])
+    app = QApplication.instance() or QApplication([])
     assert app is not None
 
     manager = DownloadManager(max_concurrent=1)
@@ -69,7 +70,9 @@ def test_download_manager_concurrency_deduplication_and_cancel(tmp_path: Path) -
     def fake_start(job_id: str) -> None:
         job = manager.get_job(job_id)
         assert job is not None
-        job.status = "Downloading (0.0%)"
+        job.status = JobState.RUNNING
+        job.attempt += 1
+        job.progress.status = "Downloading (0.0%)"
         manager._active_workers[job_id] = None  # type: ignore[assignment]
         started_jobs.append(job_id)
         manager.job_updated.emit(job)
@@ -90,7 +93,8 @@ def test_download_manager_concurrency_deduplication_and_cancel(tmp_path: Path) -
 
         # Slot 1 active, slot 2 queued
         assert started_jobs == [job1.job_id]
-        assert job1.status == "Downloading (0.0%)"
+        assert job1.status == JobState.RUNNING
+        assert job1.progress.status == "Downloading (0.0%)"
         assert job2.status == "Queued"
         # Concurrent target deduplication must rename job2's file path
         assert Path(job2.request.output_path) == tmp_path / "same (1).mkv"
@@ -102,6 +106,6 @@ def test_download_manager_concurrency_deduplication_and_cancel(tmp_path: Path) -
         assert job2.status == "Queued"
 
         # Finish job1 -> job2 should immediately start
-        manager._on_worker_finished(job1.job_id, True, "Done")
+        manager._complete_attempt(job1.job_id, job1.attempt, JobResult(JobState.DONE, "Done"))
         assert job1.status == "Done"
         assert started_jobs == [job1.job_id, job2.job_id]
