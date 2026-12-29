@@ -279,8 +279,12 @@ class DownloadRequest:
 
     @property
     def native_caption_pipeline(self) -> bool:
-        # yt-dlp must see embedded text before it cuts/splits chapters or
-        # attaches cover art. Preserve that order when optional steps are on.
+        # yt-dlp drops an explicitly selected automatic track after embedding it.
+        # Let yt-dlp cut the separate file, then embed that same file with FFmpeg.
+        if self.keep_external_subtitles and self.subtitle and self.subtitle.is_auto:
+            return False
+        # Otherwise embed before optional processing so cuts and chapter
+        # splits apply to the embedded tracks too.
         return (
             self.target_mode == "combined"
             and self.captions in ("windows", "original")

@@ -71,7 +71,9 @@ def preview(
     language = track.lang if track else "language"
     if "," in opts.language and not opts.subtitle:
         language = "language"
-    if opts.sidecar or opts.captions in ("external", "separate"):
+    if opts.captions in ("external", "separate") or (
+        opts.sidecar and opts.captions in ("windows", "original")
+    ):
         suffix = (
             track.ext
             if track and opts.captions in ("external", "original")
@@ -102,6 +104,8 @@ def preview(
         parts.append(f"{opts.start or '0'} – {opts.end or 'end'}")
     if opts.mode == "subtitle":
         return Preview(extra or stem + ".srt", " · ".join(parts), "", note)
+    if extra and opts.mode == "combined" and cfg.sponsorblock_remove and not cfg.fast_postprocess:
+        note = "Separate subtitles may lose sync after SponsorBlock cuts."
     if ext == "auto":
         parts.append("Automatic format")
     return Preview(stem + ("." + ext if ext != "auto" else ""), " · ".join(parts), extra, note)

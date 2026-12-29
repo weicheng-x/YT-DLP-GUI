@@ -53,13 +53,13 @@ def live_tools():
     return tools
 
 
-def test_local_dash_download_and_windows_copy(live_tools: Tools, tmp_path: Path, monkeypatch):
-    """Serve separate H.264 + silent AAC + Japanese WebVTT. Hash packets after both remuxes."""
+@pytest.fixture()
+def dash_source(live_tools: Tools, tmp_path: Path, monkeypatch):
+    """Serve separate H.264, silent AAC and Japanese WebVTT on localhost."""
     tools = live_tools
     control = ProcessControl()
     source = tmp_path / "source"
     source.mkdir()
-    dest = tmp_path / "Downloads"
     monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
     # Independent files let yt-dlp download two formats using the normal extractor.
     control.run(
@@ -99,6 +99,42 @@ def test_local_dash_download_and_windows_copy(live_tools: Tools, tmp_path: Path,
         "WEBVTT\n\n00:00:00.100 --> 00:00:01.900\n日本語\nTest cue\n\n", encoding="utf-8"
     )
     (source / "sample.mpd").write_text(MANIFEST, encoding="utf-8")
+    handler = functools.partial(LocalFiles, directory=str(source))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield source, f"http://127.0.0.1:{server.server_port}/sample.mpd"
+        finally:
+            server.shutdown()
+            thread.join(2)
+
+
+@pytest.mark.parametrize("captions,suffix", [("separate", ".srt"), ("external", ".vtt")])
+def test_separate_subtitles_on_source_without_sponsor_segments(
+    live_tools: Tools, tmp_path: Path, dash_source, captions, suffix
+):
+    _, url = dash_source
+    dest = tmp_path / "Downloads"
+    cfg = AppConfig(use_temp_dir=False, sponsorblock_remove=True, embed_metadata=True)
+    opts = DownloadOptions(str(dest), captions=captions, language="all,-live_chat", container="mp4")
+    req = plan_download(cfg, opts, url)
+    messages = []
+    result = MediaOperation(req, live_tools, ProcessControl(), lambda _: None, messages.append).run()
+    assert result.state == JobState.DONE, result
+    video, subtitle = map(Path, result.files)
+    assert video.suffix == ".mp4" and subtitle.name == video.stem + ".ja" + suffix
+    assert "日本語" in subtitle.read_text(encoding="utf-8")
+    assert "Cutting sponsors" not in messages
+    assert set(dest.iterdir()) == {video, subtitle}
+
+
+def test_local_dash_download_and_windows_copy(live_tools: Tools, tmp_path: Path, dash_source):
+    """Hash packets after both remuxes."""
+    tools = live_tools
+    control = ProcessControl()
+    source, url = dash_source
+    dest = tmp_path / "Downloads"
 
     def packet_hash(path: Path, kind: str):
         return control.run(
@@ -126,21 +162,12 @@ def test_local_dash_download_and_windows_copy(live_tools: Tools, tmp_path: Path,
         assert result.state == JobState.DONE, result
         return [Path(path) for path in result.files]
 
-    handler = functools.partial(LocalFiles, directory=str(source))
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            url = f"http://127.0.0.1:{server.server_port}/sample.mpd"
-            raw = control.run(build_analyze_command(tools.ytdlp, url), timeout=40)
-            info = parse_video_info(url, json.loads(raw))
-            options = DownloadOptions(str(dest), name="Sample 100%", sidecar=True, language="ja")
-            req = plan_download(AppConfig(use_temp_dir=False), options, url, info)
-            assert req.separate_inputs
-            video, srt = execute(req)
-        finally:
-            server.shutdown()
-            thread.join(2)
+    raw = control.run(build_analyze_command(tools.ytdlp, url), timeout=40)
+    info = parse_video_info(url, json.loads(raw))
+    options = DownloadOptions(str(dest), name="Sample 100%", sidecar=True, language="ja")
+    req = plan_download(AppConfig(use_temp_dir=False), options, url, info)
+    assert req.separate_inputs
+    video, srt = execute(req)
 
     assert video.name == "Sample 100%.mkv" and srt.name == "Sample 100%.ja.srt"
     assert "日本語" in srt.read_text(encoding="utf-8")

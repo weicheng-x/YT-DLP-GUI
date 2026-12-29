@@ -134,9 +134,9 @@ def detect_postprocess_status(line: str) -> str | None:
         return "Embedding subtitles..."
     if "[Merger]" in line:
         return "Merging..."
-    if "[SponsorBlock]" in line:
+    if "[SponsorBlock] Fetching" in line:
         return "Fetching SponsorBlock..."
-    if "[ModifyChapters]" in line:
+    if "[ModifyChapters] Removing chapters" in line:
         return "Cutting sponsors..."
     if "[SplitChapters]" in line:
         return "Splitting chapters..."

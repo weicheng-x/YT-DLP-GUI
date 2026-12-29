@@ -18,7 +18,6 @@ MUTED = "#b2c0ce"
 WARNING = "#ffcb82"
 ERROR = "#ff9d99"
 PANEL = "#20252d"
-BASE = "#161a20"
 
 DARK_STYLESHEET = """
 QWidget {

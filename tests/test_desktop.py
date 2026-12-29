@@ -116,6 +116,42 @@ def test_captions_quality_and_primary_controls_fit(window, qapp, info, width, he
     assert editor.captions.value() == "windows"
 
 
+def test_sponsor_warning_keeps_single_and_batch_downloads_enabled(window, qapp, info):
+    window.resize(780, 500)
+    editor = ready(window, info)
+    editor.captions.choose("separate")
+    controls = window.options_tab.controls
+    controls["sponsorblock_remove"].setChecked(True)
+    settle(qapp)
+    assert editor.note.isVisible() and "SponsorBlock" in editor.note.text()
+    assert editor.submit.isEnabled() and not editor.problem.isVisible()
+    with patch.object(window.download_manager, "submit") as submit:
+        editor.submit.click()
+        req = submit.call_args.args[0]
+        assert req.captions == "separate" and req.sponsorblock_remove
+    editor.captions.choose("windows")
+    assert not editor.note.isVisible()
+    editor.sidecar.setChecked(True)
+    assert editor.note.isVisible() and editor.submit.isEnabled()
+    controls["fast_postprocess"].setChecked(True)
+    assert not editor.note.isVisible()
+    controls["fast_postprocess"].setChecked(False)
+
+    dlg = BatchAddDialog(window.config, URL + "\n" + URL + "2", window)
+    dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    dlg.show()
+    dlg.next.click()
+    dlg.editor.captions.choose("external")
+    settle(qapp)
+    assert dlg.editor.note.isVisible() and "SponsorBlock" in dlg.editor.note.text()
+    assert dlg.editor.submit.isEnabled() and not dlg.editor.problem.isVisible()
+    dlg.editor.submit.click()
+    assert len(dlg.requests) == 2
+    assert all(r.captions == "external" and r.sponsorblock_remove for r in dlg.requests)
+    dlg.deleteLater()
+    settle(qapp)
+
+
 def test_two_ways_to_resolve_custom_options_preserve_other_flags(window, info):
     editor = ready(window, info)
     editor.toggle.click()

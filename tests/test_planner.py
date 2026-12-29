@@ -12,6 +12,7 @@ from app.config import AppConfig
 from app.core.arguments import review_arguments
 from app.core.command_builder import build_download_command
 from app.core.planner import DownloadOptions, Tools, choose_subtitle, plan_download
+from app.core.preview import preview
 from app.core.progress_parser import apply_aria2_line, detect_stream_stage
 from app.core.validation import (
     parse_extra_args,
@@ -106,6 +107,61 @@ def test_manual_and_generated_captions(tmp_path):
         plan_download(
             AppConfig(), replace(opts, mode="subtitle", subtitle=None, language="zh"), URL, data
         )
+
+
+@pytest.mark.parametrize(
+    "captions,sidecar",
+    [("separate", False), ("external", False), ("windows", True), ("original", True)],
+)
+def test_sponsor_cuts_preserve_separate_subtitles_and_warn(tmp_path, captions, sidecar):
+    cfg = AppConfig(sponsorblock_remove=True, embed_metadata=True)
+    opts = DownloadOptions(str(tmp_path), captions=captions, sidecar=sidecar, language="ja")
+    data = info()
+    req = plan_download(cfg, opts, URL, data)
+    cmd = build_download_command("yt-dlp", req)
+    assert cmd[cmd.index("--sponsorblock-remove") + 1] == "sponsor"
+    assert cmd[cmd.index("--sub-langs") + 1] == "ja"
+    assert "--write-subs" in cmd and "--skip-download" not in cmd
+    assert ("--embed-subs" in cmd) == sidecar
+    assert ("--convert-subs" in cmd) == (captions in ("separate", "windows"))
+    output = preview(opts, cfg, data)
+    assert output.sidecar and "SponsorBlock" in output.note and "sync" in output.note
+
+
+@pytest.mark.parametrize("captions", ["windows", "original"])
+def test_sponsor_cuts_keep_the_selected_automatic_track_for_both_outputs(tmp_path, captions):
+    data = info()
+    cfg = AppConfig(sponsorblock_remove=True)
+    opts = DownloadOptions(str(tmp_path), captions=captions, subtitle=data.subtitles[1], sidecar=True)
+    req = plan_download(cfg, opts, URL, data)
+    cmd = build_download_command("yt-dlp", req)
+    assert req.custom_mux and req.keep_external_subtitles and not req.separate_inputs
+    assert "--sponsorblock-remove" in cmd and "--write-auto-subs" in cmd
+    assert "--write-subs" not in cmd and "--embed-subs" not in cmd
+    embedded = plan_download(cfg, replace(opts, sidecar=False), URL, data)
+    assert "--embed-subs" in build_download_command("yt-dlp", embedded)
+
+
+def test_sponsor_warning_only_applies_to_separate_files_with_active_cuts(tmp_path):
+    cfg = AppConfig(sponsorblock_remove=True)
+    opts = DownloadOptions(str(tmp_path), captions="separate", language="ja")
+    data = info()
+    for settings, options in (
+        (replace(cfg, sponsorblock_remove=False), opts),
+        (replace(cfg, fast_postprocess=True), opts),
+        (cfg, replace(opts, mode="subtitle")),
+        (cfg, replace(opts, mode="video")),
+    ):
+        assert not preview(options, settings, data).note
+        cmd = build_download_command("yt-dlp", plan_download(settings, options, URL, data))
+        assert "--sponsorblock-remove" not in cmd
+    for captions in ("windows", "original", "off"):
+        assert not preview(replace(opts, captions=captions), cfg, data).note
+    missing = preview(replace(opts, language="fr"), cfg, data)
+    assert "No matching captions" in missing.note and not missing.sidecar
+    for incompatible in (replace(opts, clip=True, end="10"), replace(opts, captions="burn")):
+        with pytest.raises(ValueError, match="sponsor cuts"):
+            plan_download(cfg, incompatible, URL, data)
 
 
 @pytest.mark.parametrize(
@@ -259,8 +315,6 @@ def test_private_capture_ignores_profile_and_sensitive_metadata_settings(tmp_pat
 
 
 def test_preview_and_plan_agree_on_video_when_audio_is_selected(tmp_path):
-    from app.core.preview import preview
-
     data = info()
     data.video_formats[0].has_audio = True
     opts = DownloadOptions(str(tmp_path), audio_id="a1")

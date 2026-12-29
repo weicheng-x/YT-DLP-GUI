@@ -273,10 +273,6 @@ def plan_download(
             raise ValueError(
                 "Disable chapter splitting and sponsor cuts in Settings for clips or permanent captions."
             )
-        if cfg.sponsorblock_remove and (sub in ("separate", "external") or opts.sidecar):
-            raise ValueError(
-                "Separate subtitles cannot follow sponsor cuts. Use only embedded captions or disable cuts."
-            )
         if cfg.embed_thumbnail and (sub == "burn" or opts.clip):
             raise ValueError(
                 "Disable embedded cover art for clips or permanent captions. You can still save a thumbnail."

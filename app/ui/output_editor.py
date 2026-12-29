@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QInputDialog,
+    QLabel,
     QMessageBox,
     QVBoxLayout,
     QWidget,
@@ -162,8 +163,8 @@ class OutputEditor(QWidget):
         self.rename.clicked.connect(self._rename)
         files.addWidget(self.rename)
         body.addLayout(files)
-        self.file_row, self.output_name, self.detail = self._file_item(FILE_SVG)
-        self.sub_row, self.sub_name, self.sub_detail = self._file_item(CAPTION_SVG)
+        self.file_row, self.output_name, self.detail, _ = self._file_item(FILE_SVG)
+        self.sub_row, self.sub_name, self.sub_detail, self.sub_icon = self._file_item(CAPTION_SVG)
         self.sub_detail.setText("Separate subtitles")
         body.addWidget(self.file_row)
         body.addWidget(self.sub_row)
@@ -184,11 +185,11 @@ class OutputEditor(QWidget):
         )
         policy.addWidget(self.collision, 1)
         body.addLayout(policy)
-        self.note = label("", "warning", wrap=True)
-        body.addWidget(self.note)
         body.addStretch(1)
         self.summary_scroll = scroll(summary)
         card.addWidget(self.summary_scroll, 1)
+        self.note = label("", "warning", wrap=True)
+        card.addWidget(self.note)
         self.problem = label("", "error", wrap=True)
         self.problem.hide()
         card.addWidget(self.problem)
@@ -213,13 +214,16 @@ class OutputEditor(QWidget):
         for card in (self.left_layout, self.card):
             card.setContentsMargins(margin, margin, margin, margin)
             card.setSpacing(gap)
-        self.body.setSpacing(gap)
+        compact = density == "compact"
+        self.body.setSpacing(4 if compact else gap)
+        self.sub_detail.setVisible(not compact)
+        self.sub_icon.setFixedHeight(20 if compact else 36)
         self.grid.setVerticalSpacing(gap)
         self.grid.setHorizontalSpacing(max(10, gap))
         self.grid.setContentsMargins(0, 0, 0, 0)
 
     @staticmethod
-    def _file_item(svg: str) -> tuple[QWidget, ShortLabel, ShortLabel]:
+    def _file_item(svg: str) -> tuple[QWidget, ShortLabel, ShortLabel, QLabel]:
         box = QWidget()
         row = QHBoxLayout(box)
         row.setContentsMargins(0, 2, 0, 2)
@@ -236,7 +240,7 @@ class OutputEditor(QWidget):
         lines.addWidget(name)
         lines.addWidget(detail)
         row.addLayout(lines, 1)
-        return box, name, detail
+        return box, name, detail, icon
 
     def _expand(self, expanded: bool) -> None:
         self.advanced.setVisible(expanded)

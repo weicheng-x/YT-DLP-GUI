@@ -2,7 +2,7 @@
 
 A Windows desktop app for [yt-dlp](https://github.com/yt-dlp/yt-dlp). Paste a link, choose the file you want and download. You can see the expected filename, captions and destination before starting. Custom arguments are optional under **Advanced**.
 
-**[Download v2.0.0 for Windows x64](https://github.com/weicheng-x/YT-DLP-GUI/releases/download/v2.0.0/yt-dlp-gui-windows-x64.zip)** · [All release files and checksums](https://github.com/weicheng-x/YT-DLP-GUI/releases/tag/v2.0.0)
+**[Download v2.0.1 for Windows x64](https://github.com/weicheng-x/YT-DLP-GUI/releases/download/v2.0.1/yt-dlp-gui-windows-x64.zip)** · [All release files and checksums](https://github.com/weicheng-x/YT-DLP-GUI/releases/tag/v2.0.1)
 
 ## Get started
 
@@ -26,6 +26,8 @@ The app and companion are unsigned. Python is only needed for running from sourc
 | **Off** | No subtitles requested. |
 
 **Windows captions** is the default on new installations. A separate SRT can also be saved alongside the MKV. The app copies the picture and sound without re-encoding for ordinary caption conversions. This preserves the original codecs, so the player still needs to support those codecs. Precise clip cuts, permanent captions and explicit recoding can change the picture.
+
+**Using SponsorBlock?** You can save a separate SRT or source subtitle file with **Video + audio**, including in a batch. If SponsorBlock removes a segment, the separate file may go out of sync. You can continue with both options enabled or turn off **Remove sponsor segments using SponsorBlock** in **Settings → Processing** to preserve the original timing.
 
 **Already downloaded the video?** Use **Downloads → Save Windows copy…**. Pick the video, select one embedded text track or provide a separate subtitle file, then click **Save a copy**. For example, `Episode.mp4` stays in place and `Episode.windows.mkv` appears alongside it. You can choose another folder. This is a local operation using FFmpeg and FFprobe. It requires no new download and keeps the main video and all audio tracks. Bitmap subtitles need a text alternative.
 
@@ -86,6 +88,6 @@ $env:FFMPEG_TEST_EXE = (Get-Command ffmpeg.exe).Source
 .\build.ps1
 ```
 
-The build also works with `build.bat`. Release files go in `dist/v2.0.0/`. Only the application, documentation, license and explicit companion files enter the archives.
+The build also works with `build.bat`. Release files go in `dist/v2.0.1/`. Only the application, documentation, license and explicit companion files enter the archives.
 
 [MIT license](LICENSE)

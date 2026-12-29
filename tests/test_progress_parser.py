@@ -40,9 +40,15 @@ def test_apply_aria2_line_and_stage_detection() -> None:
     assert p.percent == 30.0
     assert p.total_bytes == 40 * 1024 * 1024
 
-    assert detect_postprocess_status("[EmbedSubtitle] Embedding subtitles in \"x.mp4\"") == "Embedding subtitles..."
-    assert detect_postprocess_status("[Merger] Merging formats into \"x.mkv\"") == "Merging..."
-    assert detect_destination_path('[Merger] Merging formats into "D:\\out\\video.mkv"') == r"D:\out\video.mkv"
+    assert (
+        detect_postprocess_status('[EmbedSubtitle] Embedding subtitles in "x.mp4"')
+        == "Embedding subtitles..."
+    )
+    assert detect_postprocess_status('[Merger] Merging formats into "x.mkv"') == "Merging..."
+    assert (
+        detect_destination_path('[Merger] Merging formats into "D:\\out\\video.mkv"')
+        == r"D:\out\video.mkv"
+    )
     assert detect_destination_path(r"[download] Destination: D:\out\sub.ja.vtt") == r"D:\out\sub.ja.vtt"
 
 
@@ -60,10 +66,12 @@ def test_detect_stream_stage_and_stage_progress_label() -> None:
 def test_postprocess_stages_and_movefiles_destination() -> None:
     assert detect_postprocess_status("[SponsorBlock] Fetching segments") == "Fetching SponsorBlock..."
     assert detect_postprocess_status("[ModifyChapters] Removing chapters") == "Cutting sponsors..."
+    assert detect_postprocess_status("[SponsorBlock] SponsorBlock is not supported for TVer") is None
+    assert detect_postprocess_status("[ModifyChapters] SponsorBlock information is unavailable") is None
     assert detect_postprocess_status("[VideoRemuxer] Remuxing video") == "Remuxing..."
     assert detect_postprocess_status("[Metadata] Adding metadata") == "Embedding metadata..."
     assert detect_postprocess_status("[EmbedThumbnail] AtomicParsley") == "Embedding thumbnail..."
-    assert detect_postprocess_status("[MoveFiles] Moving file \"a\" to \"b\"") == "Moving to folder..."
+    assert detect_postprocess_status('[MoveFiles] Moving file "a" to "b"') == "Moving to folder..."
     assert (
         detect_destination_path(
             r'[MoveFiles] Moving file "E:\yt-dlp-temp\video.mp4" to "D:\Downloads\video.mp4"'
