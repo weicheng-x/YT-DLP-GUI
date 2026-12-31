@@ -244,9 +244,7 @@ class CaptureSession:
             return 400, {}
         src = urlsplit(self.page)
         referer = urlunsplit((src.scheme, src.netloc, src.path, "", ""))
-        self._stream = CapturedStream(
-            media, self.page, redact_text(body["title"]), referer=referer, content_type=mime
-        )
+        self._stream = CapturedStream(media, self.page, redact_text(body["title"]), referer=referer)
         self._last = time.monotonic()
         self._deadline = min(self._last + 130, self._start + MAX_AGE)
         return 200, {}

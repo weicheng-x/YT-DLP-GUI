@@ -84,4 +84,23 @@ def test_parse_playlist_unwraps_first_entry() -> None:
         ],
     }
     info = parse_video_info("https://example.com/list", payload)
-    assert info.title == "First Entry"
+    assert info.title == "First Entry" and info.media_id == "1"
+
+
+def test_preview_keeps_the_id_and_available_tracks_without_raw_media_links() -> None:
+    from app.config import AppConfig
+    from app.core.planner import DownloadOptions
+    from app.core.preview import preview
+
+    signed = "https://cdn.example.com/item?token=temporary"
+    data = {
+        "id": "123",
+        "url": signed,
+        "title": "Episode",
+        "subtitles": {"en": [], "ja": [{"ext": "vtt", "url": signed}], "de": [None, {}]},
+        "automatic_captions": {"ja": [{"ext": "vtt", "url": signed}]},
+    }
+    info = parse_video_info("https://example.org/watch", data)
+    assert info.has_direct_url and signed not in repr(info)
+    assert [(s.lang, s.is_auto) for s in info.subtitles] == [("ja", False), ("ja", True)]
+    assert preview(DownloadOptions("Downloads"), AppConfig(), info).filename == "Episode [123].mkv"

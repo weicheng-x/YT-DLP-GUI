@@ -2,7 +2,7 @@
 
 A Windows desktop app for [yt-dlp](https://github.com/yt-dlp/yt-dlp). Paste a link, choose the file you want and download. You can see the expected filename, captions and destination before starting. Custom arguments are optional under **Advanced**.
 
-**[Download v2.0.1 for Windows x64](https://github.com/weicheng-x/YT-DLP-GUI/releases/download/v2.0.1/yt-dlp-gui-windows-x64.zip)** · [All release files and checksums](https://github.com/weicheng-x/YT-DLP-GUI/releases/tag/v2.0.1)
+**[Download v2.1.0 for Windows x64](https://github.com/weicheng-x/YT-DLP-GUI/releases/download/v2.1.0/yt-dlp-gui-windows-x64.zip)** · [All release files and checksums](https://github.com/weicheng-x/YT-DLP-GUI/releases/tag/v2.1.0)
 
 ## Get started
 
@@ -27,11 +27,13 @@ The app and companion are unsigned. Python is only needed for running from sourc
 
 **Windows captions** is the default on new installations. A separate SRT can also be saved alongside the MKV. The app copies the picture and sound without re-encoding for ordinary caption conversions. This preserves the original codecs, so the player still needs to support those codecs. Precise clip cuts, permanent captions and explicit recoding can change the picture.
 
+**Want several languages?** In **Settings → Defaults → Language or language code**, enter a list such as `ja,en` or a filter such as `all,-en.*,-live_chat`. The latter skips English variants and live chat. Analyze keeps the filter and shows how many tracks match. To override it for one download, select an individual track in **Language**. For permanent captions, choose just one track.
+
 **Using SponsorBlock?** You can save a separate SRT or source subtitle file with **Video + audio**, including in a batch. If SponsorBlock removes a segment, the separate file may go out of sync. You can continue with both options enabled or turn off **Remove sponsor segments using SponsorBlock** in **Settings → Processing** to preserve the original timing.
 
 **Already downloaded the video?** Use **Downloads → Save Windows copy…**. Pick the video, select one embedded text track or provide a separate subtitle file, then click **Save a copy**. For example, `Episode.mp4` stays in place and `Episode.windows.mkv` appears alongside it. You can choose another folder. This is a local operation using FFmpeg and FFprobe. It requires no new download and keeps the main video and all audio tracks. Bitmap subtitles need a text alternative.
 
-**No captions available?** Try another language or include auto-generated captions under Advanced. The app can convert supplied text. It cannot create a transcript. A video without requested text shows a warning. A subtitles-only job needs an actual subtitle file to succeed.
+**No captions available?** Try another language or include auto-generated captions under Advanced. The app can convert supplied text. It cannot create a transcript. A video without requested text shows a warning. Subtitles-only downloads and permanent captions require a subtitle file with timed text.
 
 ## Sniff Stream in Firefox
 
@@ -47,10 +49,12 @@ Only the paired tab is monitored. Invitations expire, the loopback port changes 
 ## Daily use
 
 - **Multiple links** — paste several links or click **Add multiple links**. Review the duplicate and invalid counts, then choose options for the whole batch. Each link queues one item.
-- **Existing files** — **Keep both** is the default. You can also skip an existing file or ask before replacing it. Related subtitle files are renamed with their video. Clear completed removes completed and skipped rows. Retry failed leaves cancelled jobs alone.
+- **Existing files** — **Keep both** is the default. You can also skip an existing file or ask before replacing it. If more than six files conflict, **Show Details** lists them all. Related subtitle files are renamed with their video. Clear completed removes completed and skipped rows. Retry failed leaves cancelled jobs alone.
 - **Advanced** — choose a container, specific tracks, a clip, speed limit, thumbnail or custom yt-dlp arguments such as `--retries 5`. Quote paths containing spaces. Arguments apply to this download or batch until you explicitly save them as defaults. The app highlights conflicts with quality, format or speed. It reserves output paths, progress, subtitles and job-control options. Only use arguments you trust.
 - **Settings** — choose defaults, network and cookie options, processing, staging and concurrency. Up to six jobs can run at once. **Settings → Activity** contains recent messages. Clipboard monitoring is off by default.
 - **Shortcuts** — **Ctrl+L** focuses the link, **Enter** analyzes it, **Ctrl+Enter** downloads and **Ctrl+Shift+V** opens a batch from the clipboard. **Ctrl+1 / 2 / 3** selects the three pages. In Downloads, **Enter** runs the row action and **Shift+F10** opens the menu.
+
+Changing a link clears one-off arguments, clip times and thumbnail requests, even if you skipped Analyze. The app keeps recognized private options such as passwords and authorization headers out of saved defaults. Use **Settings → Network** to check whether your selected yt-dlp supports Firefox requests.
 
 ### Upgrading from v1
 
@@ -88,6 +92,6 @@ $env:FFMPEG_TEST_EXE = (Get-Command ffmpeg.exe).Source
 .\build.ps1
 ```
 
-The build also works with `build.bat`. Release files go in `dist/v2.0.1/`. Only the application, documentation, license and explicit companion files enter the archives.
+The build also works with `build.bat`. Release files go in `dist/v2.1.0/`. Only the application, documentation, license and explicit companion files enter the archives.
 
 [MIT license](LICENSE)

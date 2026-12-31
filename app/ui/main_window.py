@@ -379,11 +379,19 @@ class MainWindow(QMainWindow):
         msg = QMessageBox(self)
         msg.setWindowTitle("Files already exist")
         msg.setTextFormat(Qt.TextFormat.PlainText)
-        msg.setText("What would you like to do with these files?")
-        msg.setInformativeText("\n".join(str(p) for p in conflict.paths[:6]))
+        paths = [str(path) for path in conflict.paths]
+        count = len(paths)
+        msg.setText("This file already exists." if count == 1 else f"{count} files already exist.")
+        preview = paths[:6]
+        if count > len(preview):
+            preview.append(f"… and {count - len(preview)} more. Show Details to see the full list.")
+            msg.setDetailedText("\n".join(paths))
+        msg.setInformativeText("\n".join(preview))
         keep = msg.addButton("Keep both", QMessageBox.ButtonRole.AcceptRole)
         skip = msg.addButton("Skip", QMessageBox.ButtonRole.RejectRole)
-        overwrite = msg.addButton("Replace", QMessageBox.ButtonRole.DestructiveRole)
+        overwrite = msg.addButton(
+            "Replace" if count == 1 else f"Replace all {count}", QMessageBox.ButtonRole.DestructiveRole
+        )
         msg.setDefaultButton(keep)
         msg.exec()
         answers: dict[QAbstractButton, str] = {keep: "keep", skip: "skip", overwrite: "replace"}

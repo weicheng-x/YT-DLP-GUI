@@ -182,7 +182,7 @@ class Workspace:
         backups = []
         published = []
         try:
-            for k, (item, target) in enumerate(zip(items, paths)):
+            for k, (item, target) in enumerate(zip(items, paths, strict=True)):
                 if target in existing:
                     if target.is_symlink() or not target.is_file():
                         raise ValueError("Cannot replace a folder or link.")

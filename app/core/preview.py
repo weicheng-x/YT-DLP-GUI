@@ -6,7 +6,12 @@ from dataclasses import dataclass
 
 from app.config import AppConfig
 from app.constants import DEFAULT_FILENAME_TEMPLATE
-from app.core.planner import LANGUAGES, DownloadOptions, choose_subtitle, select_tracks
+from app.core.planner import (
+    LANGUAGES,
+    DownloadOptions,
+    matching_subtitles,
+    select_tracks,
+)
 from app.core.validation import sanitize_filename
 from app.models import VideoInfo, clean_codec
 
@@ -25,8 +30,8 @@ def preview(
     stem = opts.name
     if not stem and info:
         stem = info.title
-        if cfg.filename_template == DEFAULT_FILENAME_TEMPLATE and (ident := info.raw_json.get("id")):
-            stem += f" [{ident}]"
+        if cfg.filename_template == DEFAULT_FILENAME_TEMPLATE and info.media_id:
+            stem += f" [{info.media_id}]"
         elif cfg.filename_template not in ("", DEFAULT_FILENAME_TEMPLATE, "%(title)s"):
             stem = "Name from template"
     if not stem:
@@ -65,28 +70,35 @@ def preview(
             parts.append(clean_codec(codec).upper())
         elif opts.mode == "audio":
             parts.append("Audio only")
-    track = opts.subtitle
-    if info and not track:
-        track = choose_subtitle(info.subtitles, opts.language, opts.include_auto)
+    tracks = [opts.subtitle] if opts.subtitle else []
+    if info and not tracks and opts.captions != "off":
+        tracks = matching_subtitles(info.subtitles, opts.language, opts.include_auto)
+    track = tracks[0] if tracks else None
     language = track.lang if track else "language"
-    if "," in opts.language and not opts.subtitle:
-        language = "language"
     if opts.captions in ("external", "separate") or (
         opts.sidecar and opts.captions in ("windows", "original")
     ):
-        suffix = (
-            track.ext
-            if track and opts.captions in ("external", "original")
-            else ("source" if opts.captions in ("external", "original") else "srt")
-        )
-        extra = f"{stem}.{language}.{suffix}"
+        suffix = "srt"
+        if opts.captions in ("external", "original"):
+            suffix = track.ext if track and track.ext else "source"
+        extra = f"{stem}.{sanitize_filename(language)}.{suffix}"
+        if len(tracks) > 1:
+            extra += f"  + {len(tracks) - 1} more"
     else:
         extra = ""
     note = ""
     if opts.captions != "off":
-        if info and not track:
+        if info and not tracks:
             note = "No matching captions. Choose a different language or save without them."
             extra = ""
+        elif len(tracks) > 1:
+            kind = {
+                "windows": "SRT tracks inside",
+                "original": "source tracks inside",
+                "separate": "SRT files",
+                "external": "subtitle files",
+            }.get(opts.captions, "subtitle tracks")
+            parts.append(f"{len(tracks)} {kind}")
         elif opts.captions == "windows":
             selected = (
                 (track.name or names.get(language, language.upper())) + " "

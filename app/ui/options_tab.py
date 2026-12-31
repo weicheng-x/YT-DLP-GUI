@@ -404,6 +404,7 @@ class OptionsTab(QWidget):
 
     def _profile_result(self, result: FirefoxEnvStatus) -> None:
         self.ff_status.setText(result.detail)
+        self.ff_status.setStyleSheet("color:#ffcb82" if result.has_warning else "color:#74e6ca")
         self.ff_status.show()
 
     def _profile_done(self) -> None:
@@ -453,12 +454,11 @@ class OptionsTab(QWidget):
         layout.addWidget(label("Sniff Stream in Firefox", "heading"))
         self.companion = app_base_dir() / "extension"
         found = (self.companion / "manifest.json").is_file()
+        firefox = find_firefox_executable()
         layout.addWidget(
             label(
-                "Firefox found"
-                if find_firefox_executable()
-                else "Install Firefox to use Sniff Stream.",
-                "accent" if find_firefox_executable() else "warning",
+                "Firefox found" if firefox else "Install Firefox to use Sniff Stream.",
+                "accent" if firefox else "warning",
             )
         )
         layout.addWidget(

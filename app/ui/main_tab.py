@@ -177,11 +177,16 @@ class MainTab(QWidget):
         self.discard.clicked.connect(self._discard)
 
     def _edited(self, text: str) -> None:
-        different = bool(
-            self.source.page
-            and (self.editor.info or self.editor.filename)
-            and text.strip() != self.source.page
-        )
+        if text.strip() == self.source.page:
+            return
+        # Quick downloads have no metadata. Their per-link options (including
+        # private headers) must still be cleared when the link changes.
+        try:
+            validate_url(self.source.page)
+        except ValueError:
+            different = False
+        else:
+            different = True
         self.source.change(text)
         self.editor.set_source(None, new=different)
         self.thumbnail.clear()

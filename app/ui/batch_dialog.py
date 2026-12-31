@@ -14,34 +14,10 @@ from PySide6.QtWidgets import (
 
 from app.config import AppConfig
 from app.core.planner import Tools
-from app.core.validation import validate_url
+from app.core.validation import split_links
 from app.models import DownloadRequest
 from app.ui.controls import button, label
 from app.ui.output_editor import OutputEditor
-
-
-def split_links(raw: str) -> tuple[list[str], int, int]:
-    valid = []
-    seen = set()
-    bad = duplicates = 0
-    for line in raw.splitlines():
-        tokens = line.split()
-        # Also accept two copied URLs on the same line, never pieces of prose.
-        if len(tokens) > 1 and any(not t.lower().startswith(("http://", "https://")) for t in tokens):
-            bad += 1
-            continue
-        for text in tokens:
-            try:
-                link = validate_url(text)
-            except ValueError:
-                bad += 1
-                continue
-            if link in seen:
-                duplicates += 1
-                continue
-            valid.append(link)
-            seen.add(link)
-    return valid, duplicates, bad
 
 
 class BatchAddDialog(QDialog):

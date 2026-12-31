@@ -116,6 +116,30 @@ def test_replacement_is_rolled_back_if_a_sidecar_is_locked(tmp_path):
         area.close()
 
 
+def test_replacement_requires_a_new_answer_if_a_file_changes(tmp_path):
+    area = Workspace(request(tmp_path, "ask"))
+    target = area.folder / "Test.mkv"
+    target.write_text("old")
+    media = staged(area, target.name, "download")
+    prompts = []
+
+    def ask(conflict):
+        prompts.append(conflict.paths)
+        if len(prompts) == 1:
+            target.write_text("changed while the dialog was open")
+            conflict.answer = "replace"
+        else:
+            conflict.answer = "skip"
+        conflict.resolved.set()
+
+    try:
+        assert area.publish([media], ProcessControl(), ask) == ()
+        assert prompts == [(target,), (target,)]
+        assert target.read_text() == "changed while the dialog was open"
+    finally:
+        area.close()
+
+
 def test_failed_rollback_never_deletes_previous_files(tmp_path):
     area = Workspace(request(tmp_path, "ask"))
     target = area.folder / "A.mkv"

@@ -63,9 +63,7 @@ def _extract_formats(
             or (fmt.get("height") is not None and raw_vcodec != "none")
         )
         has_audio = (
-            bool(acodec)
-            or (audio_ext not in (None, "", "none"))
-            or resolution_str == "audio only"
+            bool(acodec) or (audio_ext not in (None, "", "none")) or resolution_str == "audio only"
         )
         filesize = fmt.get("filesize") or fmt.get("filesize_approx")
 
@@ -119,35 +117,29 @@ def _extract_formats(
     return video_formats, audio_formats
 
 
-def _collect_subtitle_dict(
-    source: object,
-    is_auto: bool,
-    seen: set[tuple[str, bool]],
-    out: list[SubtitleFormat],
-) -> None:
+def _extract_subtitles(source: object, *, is_auto: bool) -> list[SubtitleFormat]:
+    """Each yt-dlp dictionary has one entry per language and caption type."""
+    tracks: list[SubtitleFormat] = []
     if not isinstance(source, dict):
-        return
+        return tracks
     for lang, items in source.items():
-        if lang == "live_chat":
+        if lang == "live_chat" or not isinstance(items, list):
             continue
-        key = (str(lang), is_auto)
-        if key in seen:
+        formats = [item for item in items if isinstance(item, dict) and item]
+        if not formats:
             continue
-        seen.add(key)
-        name, ext = "", ""
-        if isinstance(items, list) and items:
-            preferred = next(
-                (
-                    item
-                    for item in items
-                    if isinstance(item, dict) and item.get("ext") in _PREFERRED_SUB_EXTS
-                ),
-                items[0],
+        preferred = next(
+            (item for item in formats if item.get("ext") in _PREFERRED_SUB_EXTS), formats[0]
+        )
+        tracks.append(
+            SubtitleFormat(
+                lang=str(lang),
+                name=str(preferred.get("name") or ""),
+                ext=str(preferred.get("ext") or ""),
+                is_auto=is_auto,
             )
-            if isinstance(preferred, dict):
-                name = str(preferred.get("name") or "")
-                ext = str(preferred.get("ext") or "")
-        out.append(SubtitleFormat(lang=str(lang), name=name, ext=ext, is_auto=is_auto))
+        )
+    return tracks
 
 
 def parse_video_info(url: str, data: dict[str, Any]) -> VideoInfo:
@@ -155,10 +147,8 @@ def parse_video_info(url: str, data: dict[str, Any]) -> VideoInfo:
     entry = _unwrap_entry(data)
     video_formats, audio_formats = _extract_formats(entry.get("formats"))
 
-    subtitles: list[SubtitleFormat] = []
-    seen_subs: set[tuple[str, bool]] = set()
-    _collect_subtitle_dict(entry.get("subtitles"), False, seen_subs, subtitles)
-    _collect_subtitle_dict(entry.get("automatic_captions"), True, seen_subs, subtitles)
+    subtitles = _extract_subtitles(entry.get("subtitles"), is_auto=False)
+    subtitles.extend(_extract_subtitles(entry.get("automatic_captions"), is_auto=True))
 
     return VideoInfo(
         url=url,
@@ -167,9 +157,9 @@ def parse_video_info(url: str, data: dict[str, Any]) -> VideoInfo:
         duration=entry.get("duration"),
         thumbnail_url=_pick_thumbnail(entry),
         uploader=str(entry.get("uploader") or entry.get("channel") or ""),
-        extractor=str(entry.get("extractor_key") or entry.get("extractor") or ""),
+        media_id=str(entry.get("id") or ""),
+        has_direct_url=bool(entry.get("url")),
         video_formats=video_formats,
         audio_formats=audio_formats,
         subtitles=subtitles,
-        raw_json=entry,
     )

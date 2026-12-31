@@ -28,7 +28,7 @@ from app.constants import (
     MAX_CONCURRENT_DOWNLOADS,
     MAX_CONCURRENT_FRAGMENTS,
 )
-from app.core.validation import sanitize_filename
+from app.core.validation import contains_secrets, sanitize_filename
 
 __all__ = [
     "AppConfig",
@@ -137,7 +137,6 @@ class AppConfig:
     aria2c_connections: int = 16
     concurrent_fragments: int = DEFAULT_CONCURRENT_FRAGMENTS
     max_concurrent_downloads: int = DEFAULT_CONCURRENT_DOWNLOADS
-    embed_subtitles: bool = True
     keep_external_subtitles: bool = False
     preferred_sub_langs: str = DEFAULT_SUBTITLE_LANGS
     fast_postprocess: bool = False
@@ -145,7 +144,6 @@ class AppConfig:
     embed_metadata: bool = False
     embed_chapters: bool = False
     split_chapters: bool = False
-    force_overwrite: bool = False  # legacy setting, never inferred from an old install
     sponsorblock_remove: bool = False
     extra_args: str = ""
 
@@ -193,7 +191,8 @@ class AppConfig:
                 filtered["collision"] = "keep"
                 if filtered.get("filename_template") == "%(title)s":
                     filtered["filename_template"] = DEFAULT_FILENAME_TEMPLATE
-                if not filtered.get("embed_subtitles", True):
+                # Read the legacy flag once, without writing obsolete options back.
+                if data.get("embed_subtitles") is False:
                     filtered["caption_mode"] = (
                         "external" if filtered.get("keep_external_subtitles") else "off"
                     )
@@ -202,7 +201,8 @@ class AppConfig:
                 filtered["review_imported_args"] = bool(filtered.get("extra_args"))
             cfg = cls(**filtered)
             cfg.config_version = CONFIG_SCHEMA_VERSION
-            cfg.force_overwrite = False
+            if contains_secrets(cfg.extra_args):
+                cfg.review_imported_args = True
             for name, allowed in (
                 ("default_container", CONTAINERS),
                 ("cookie_browser", BROWSERS),
@@ -232,8 +232,6 @@ class AppConfig:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             values = asdict(self)
-            from app.core.validation import contains_secrets
-
             if "@" in self.proxy:
                 values["proxy"] = ""
             if contains_secrets(self.extra_args):

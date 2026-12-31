@@ -117,32 +117,48 @@ class Tools:
             raise ValueError("FFprobe is needed to check this output. Put it beside FFmpeg or on PATH.")
 
 
-def choose_subtitle(
+def _language_patterns(language: str) -> list[tuple[bool, re.Pattern[str]]]:
+    patterns = []
+    for token in language.split(","):
+        token = token.strip()
+        pattern = token.removeprefix("-")
+        try:
+            matcher = re.compile(".*" if pattern == "all" else pattern, re.IGNORECASE)
+        except (re.error, OverflowError, RecursionError) as exc:
+            raise ValueError("Check the subtitle language or language pattern.") from exc
+        patterns.append((token.startswith("-"), matcher))
+    return patterns
+
+
+def matching_subtitles(
     tracks: list[SubtitleFormat], language: str, include_auto: bool = False
-) -> SubtitleFormat | None:
-    """Prefer a manual match, then explicitly allowed automatic captions."""
+) -> list[SubtitleFormat]:
+    """Return one track per selected language, preferring manual text."""
     language = language.strip() or "auto"
     available = [s for s in tracks if not s.is_auto or include_auto]
     if language == "auto":
-        return min(
+        best = min(
             available,
             key=lambda s: (s.is_auto, s.lang != "en", not s.lang.startswith("en")),
             default=None,
         )
-    patterns = language.split(",")
-    for kind in (False, True):
-        for pattern in patterns:
-            if pattern.startswith("-"):
-                continue
-            try:
-                for s in available:
-                    if s.is_auto == kind and (
-                        pattern == "all" or re.fullmatch(pattern, s.lang, re.IGNORECASE)
-                    ):
-                        return s
-            except re.error:
-                continue
-    return None
+        return [best] if best else []
+    try:
+        patterns = _language_patterns(language)
+    except ValueError:
+        # The planner reports incomplete patterns while the user is typing.
+        return []
+    # yt-dlp evaluates selectors in order. A later token can remove or
+    # re-add an earlier match, so returning the first hit is premature.
+    matches: dict[str, SubtitleFormat] = {}
+    for exclude, pattern in patterns:
+        for track in available:
+            if pattern.fullmatch(track.lang):
+                if exclude:
+                    matches.pop(track.lang, None)
+                elif track.lang not in matches or not track.is_auto:
+                    matches[track.lang] = track
+    return list(matches.values())
 
 
 def select_tracks(
@@ -249,24 +265,19 @@ def plan_download(
     track = opts.subtitle if sub != "off" else None
     if track and info and track not in info.subtitles:
         raise ValueError("Select a subtitle track for the current link.")
-    if sub in ("burn", "separate") and mode == "subtitle" and info and not info.subtitles:
+    if mode == "subtitle" and info and not info.subtitles:
         raise ValueError("No subtitles were found for this video.")
     language = opts.language.strip() or "auto"
     if sub != "off" and not track and language != "auto":
-        try:
-            for pattern in language.split(","):
-                re.compile(pattern.removeprefix("-"))
-        except re.error as exc:
-            raise ValueError("Check the subtitle language or language pattern.") from exc
-    if sub == "burn" and not track and ("all" in language or "," in language):
-        raise ValueError("Choose one subtitle language for always visible captions.")
-    if (
-        sub == "burn"
-        and info
-        and not track
-        and not choose_subtitle(info.subtitles, language, opts.include_auto)
-    ):
-        raise ValueError("Choose an available subtitle track to burn into the video.")
+        _language_patterns(language)
+    if not track and (mode == "subtitle" or sub == "burn"):
+        matches = matching_subtitles(info.subtitles, language, opts.include_auto) if info else []
+        if sub == "burn" and (language == "all" or "," in language or len(matches) > 1):
+            raise ValueError("Choose one subtitle language for always visible captions.")
+        if info and not matches:
+            if sub == "burn":
+                raise ValueError("Choose an available subtitle track to burn into the video.")
+            raise ValueError("Choose a matching subtitle language or an available automatic track.")
     embed_metadata = cfg.embed_metadata and not captured
     if mode == "combined" and not cfg.fast_postprocess:
         if (cfg.split_chapters or cfg.sponsorblock_remove) and (sub == "burn" or opts.clip):
@@ -287,13 +298,6 @@ def plan_download(
             raise ValueError(
                 "To save this automatic track twice, disable optional processing in Settings."
             )
-    if (
-        mode == "subtitle"
-        and info
-        and not track
-        and not choose_subtitle(info.subtitles, language, opts.include_auto)
-    ):
-        raise ValueError("Choose a matching subtitle language or an available automatic track.")
     if opts.clip and sub == "original":
         raise ValueError("Use Windows captions, Separate SRT or Off for clips to keep timing in sync.")
     if opts.clip and sub == "external":

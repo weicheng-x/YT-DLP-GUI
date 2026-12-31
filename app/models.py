@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
 
 from app.constants import (
     DEFAULT_CONCURRENT_FRAGMENTS,
@@ -165,15 +164,6 @@ class SubtitleFormat:
     ext: str = ""
     is_auto: bool = False
 
-    def display_label(self) -> str:
-        kind = " [Auto]" if self.is_auto else ""
-        label = f"{self.lang}"
-        if self.name and self.name.lower() != self.lang.lower():
-            label += f" - {self.name}"
-        if self.ext:
-            label += f" ({self.ext})"
-        return f"{label}{kind}"
-
 
 @dataclass
 class VideoInfo:
@@ -185,11 +175,11 @@ class VideoInfo:
     duration: float | None = None
     thumbnail_url: str = ""
     uploader: str = ""
-    extractor: str = ""
+    media_id: str = ""
+    has_direct_url: bool = False
     video_formats: list[VideoFormat] = field(default_factory=list)
     audio_formats: list[AudioFormat] = field(default_factory=list)
     subtitles: list[SubtitleFormat] = field(default_factory=list)
-    raw_json: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -241,7 +231,6 @@ class DownloadRequest:
     embed_metadata: bool = False
     embed_chapters: bool = False
     split_chapters: bool = False
-    force_overwrite: bool = False
     sponsorblock_remove: bool = False
     clip_enabled: bool = False
     clip_start: str = ""
@@ -375,7 +364,6 @@ class CapturedStream:
     page_url: str
     page_title: str = ""
     referer: str = ""
-    content_type: str = ""
 
 
 @dataclass
@@ -383,7 +371,6 @@ class FirefoxEnvStatus:
     """Diagnostic status for Firefox cookies + curl_cffi TLS impersonation."""
 
     impersonate_ready: bool
-    curl_cffi_installed: bool
     firefox_profile_found: bool
     firefox_db_locked: bool
     detail: str

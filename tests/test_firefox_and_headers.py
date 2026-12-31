@@ -6,9 +6,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.core.command_builder import build_analyze_command, build_download_command
-from app.core.validation import extract_domain_referer, redact_command_for_log
+from app.core.validation import extract_domain_referer, redact_text
 from app.models import DownloadRequest
-from app.services.firefox_env import probe_firefox_env
+from app.services.firefox_env import (
+    check_firefox_impersonate_support,
+    probe_firefox_env,
+)
 
 
 def test_extract_domain_referer() -> None:
@@ -46,9 +49,28 @@ def test_referer_and_redaction_of_explicit_private_arguments() -> None:
     cmd = build_download_command("yt-dlp", req)
     assert cmd[cmd.index("--referer") + 1] == "https://player.example.com/"
     assert cmd[cmd.index("--user-agent") + 1] == "Mozilla/5.0 TestAgent"
-    redacted = redact_command_for_log(cmd)
+    redacted = redact_text("WARNING: " + cmd[cmd.index("--add-headers") + 1])
     assert "secret_val" not in redacted
-    assert "Cookie:***" in redacted
+    assert "[private header]" in redacted
+
+
+def test_support_comes_from_the_selected_executable() -> None:
+    with patch("app.services.firefox_env.subprocess.run") as run:
+        assert not check_firefox_impersonate_support("")
+        run.assert_not_called()
+        run.return_value.returncode = 0
+        run.return_value.stdout = "Client OS Source\nFirefox-155 Windows-10 curl_cffi\n"
+        assert check_firefox_impersonate_support("selected.exe")
+        assert run.call_args.args[0] == [
+            "selected.exe",
+            "--ignore-config",
+            "--list-impersonate-targets",
+        ]
+        run.return_value.returncode = 1
+        assert not check_firefox_impersonate_support("selected.exe")
+        run.return_value.returncode = 0
+        run.return_value.stdout = "Firefox - curl_cffi (unavailable)\nChrome Windows-10 curl_cffi"
+        assert not check_firefox_impersonate_support("selected.exe")
 
 
 def test_probe_firefox_env_states(tmp_path: Path) -> None:
@@ -57,7 +79,7 @@ def test_probe_firefox_env_states(tmp_path: Path) -> None:
     (profile / "cookies.sqlite").write_text("", encoding="utf-8")
 
     with (
-        patch("app.services.firefox_env.check_firefox_impersonate_support", return_value=(True, True)),
+        patch("app.services.firefox_env.check_firefox_impersonate_support", return_value=True),
         patch("app.services.firefox_env.find_firefox_profiles", return_value=[profile]),
         patch("app.services.firefox_env.is_firefox_db_locked", return_value=False),
     ):
@@ -66,9 +88,7 @@ def test_probe_firefox_env_states(tmp_path: Path) -> None:
         assert "Ready" in status.detail
 
     with (
-        patch(
-            "app.services.firefox_env.check_firefox_impersonate_support", return_value=(False, False)
-        ),
+        patch("app.services.firefox_env.check_firefox_impersonate_support", return_value=False),
         patch("app.services.firefox_env.find_firefox_profiles", return_value=[profile]),
         patch("app.services.firefox_env.is_firefox_db_locked", return_value=True),
     ):

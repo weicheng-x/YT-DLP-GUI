@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import shutil
 import subprocess
 import time
@@ -16,6 +15,7 @@ from app.constants import PROGRESS_EMIT_INTERVAL_SECS, PROGRESS_PREFIX, RESULT_P
 from app.core.command_builder import build_download_command
 from app.core.media import (
     SUBTITLE_EXTENSIONS,
+    TEXT_CODECS,
     av_signature,
     check_media,
     clip_srt,
@@ -37,7 +37,6 @@ from app.models import DownloadRequest, JobResult, JobState, ProgressInfo
 from app.services.output import Artifact, Conflict, Workspace
 from app.services.process_utils import Cancelled, ProcessControl, burn_supported
 
-log = logging.getLogger(__name__)
 _IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
 
 
@@ -48,7 +47,8 @@ def probe_file(
         raise ValueError("FFprobe could not be found. Select an FFmpeg installation with FFprobe.")
     args = [exe, "-v", "error", "-protocol_whitelist", "file,pipe,crypto,data"]
     if subtitle:
-        args.append("-count_packets")
+        # The copy and mux commands use the first subtitle stream in a sidecar.
+        args += ["-select_streams", "s:0", "-count_packets"]
     args += [
         "-show_entries",
         "format=format_name,duration:stream=index,codec_type,codec_name,height,nb_read_packets:stream_disposition=attached_pic:stream_tags=language,title,NUMBER_OF_FRAMES,DURATION",
@@ -210,26 +210,25 @@ class MediaOperation:
             if area is not None:
                 area.close()
 
+    def _verify_subtitle(self, path: Path) -> None:
+        """A timestamp without text isn't a usable subtitle cue."""
+        try:
+            data = probe_file(self.tools.ffprobe, path, self.control, subtitle=True)
+        except (RuntimeError, ValueError) as exc:
+            raise ValueError("Could not read the subtitle file. Choose a timed text track.") from exc
+        stream = data["streams"][0]
+        packets = str(stream.get("nb_read_packets", ""))
+        if stream.get("codec_name") not in TEXT_CODECS or not packets.isdecimal() or int(packets) < 1:
+            raise ValueError("The subtitle file has no usable timed text cues.")
+
     def _copy(self) -> list[Artifact]:
         req = self.req
         self.stage("Checking source")
         original = Path(req.url)
         source = self.probe(original)
         if req.copy_sidecar:
-            timed = probe_file(self.tools.ffprobe, Path(req.copy_sidecar), self.control, subtitle=True)
-            tracks = text_tracks(timed)
-            if (
-                not tracks
-                or not tracks[0].supported
-                or not any(
-                    s.get("codec_type") == "subtitle"
-                    and str(s.get("nb_read_packets", "")).isdigit()
-                    and int(s["nb_read_packets"]) > 0
-                    for s in timed["streams"]
-                )
-            ):
-                raise ValueError("Choose a text subtitle file with timed cues.")
-        if not req.copy_sidecar and not any(
+            self._verify_subtitle(Path(req.copy_sidecar))
+        elif not any(
             track.index == req.copy_stream and track.supported for track in text_tracks(source)
         ):
             raise ValueError("Select a text subtitle track or supply an SRT file.")
@@ -302,8 +301,10 @@ class MediaOperation:
                         continue
                     path = self.space.ready / f"clipped-{n}.srt"
                     path.write_text(body, encoding="utf-8")
-            if (
-                req.captions in ("windows", "separate", "burn")
+            if req.target_mode == "subtitle" or req.captions == "burn":
+                self._verify_subtitle(path)
+            elif (
+                req.captions in ("windows", "separate")
                 and path.suffix.lower() == ".srt"
                 and "-->" not in path.read_text(encoding="utf-8-sig")
             ):

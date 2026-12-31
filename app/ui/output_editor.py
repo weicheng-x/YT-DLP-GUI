@@ -23,7 +23,7 @@ from app.core.planner import (
     MODES,
     QUALITY,
     DownloadOptions,
-    choose_subtitle,
+    matching_subtitles,
     plan_download,
 )
 from app.core.preview import preview
@@ -66,7 +66,6 @@ _HELP = {
 
 class OutputEditor(QWidget):
     submitted = Signal()
-    changed = Signal()
     settings_changed = Signal()
 
     def __init__(self, config: AppConfig, *, batch: bool = False):
@@ -122,7 +121,7 @@ class OutputEditor(QWidget):
         form.addLayout(grid)
         self.hint = label("", "tip", wrap=True)
         form.addWidget(self.hint)
-        self.sidecar = QCheckBox("Also save a separate .srt file")
+        self.sidecar = QCheckBox()
         self.sidecar.toggled.connect(self._refresh)
         form.addWidget(self.sidecar)
         form.addWidget(divider())
@@ -314,11 +313,16 @@ class OutputEditor(QWidget):
                     name += " (auto-generated)"
                 self.language.addItem(name, track)
             self.language.addItem("All manual tracks", LANGUAGES[-1][1])
-            selected = choose_subtitle(self.info.subtitles, pref, self.advanced.automatic.isChecked())
+            matches = matching_subtitles(self.info.subtitles, pref, self.advanced.automatic.isChecked())
             if pref == LANGUAGES[-1][1]:
                 self.language.choose(pref)
-            elif selected:
-                self.language.choose(selected)
+            elif "," in pref or pref == "all" or len(matches) > 1:
+                # Keep multi-language preferences intact after Analyze.
+                name = next((label for label, code in LANGUAGES if code == pref), pref)
+                self.language.addItem(name, pref)
+                self.language.choose(pref)
+            elif matches:
+                self.language.choose(matches[0])
             else:
                 self.language.insertItem(0, "No match · " + pref, pref)
                 self.language.setCurrentIndex(0)
@@ -450,7 +454,6 @@ class OutputEditor(QWidget):
             self._render()
         finally:
             self._refreshing = False
-        self.changed.emit()
 
     def _render(self) -> None:
         self.advanced.sync_container(self.mode.value(), self.captions.value())
@@ -461,9 +464,9 @@ class OutputEditor(QWidget):
         self.language.setEnabled(opts.captions != "off")
         self.sidecar.setVisible(opts.captions in ("windows", "original"))
         self.sidecar.setText(
-            "Also save a separate .srt file"
+            "Also save separate SRT subtitles"
             if opts.captions == "windows"
-            else "Also save the source subtitle file"
+            else "Also save separate source subtitles"
         )
         if opts.mode == "subtitle":
             hint = "Save subtitles as a separate SRT. No video will be downloaded."

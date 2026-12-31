@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 
 from app.constants import CONTAINERS
-from app.core.validation import argument_spans
+from app.core.validation import AUTH_OPTIONS, argument_spans
 
 # These switches replace the application's file, progress or process contract.
 # Unknown yt-dlp options otherwise pass through, even on newer yt-dlp versions.
@@ -109,20 +109,9 @@ _MANAGED = {
 _FORMAT = {"--remux-video", "--merge-output-format", "--recode-video"}
 _FORMAT_ID = {"-f", "--format"}
 _RATE = {"-r", "--limit-rate", "--rate-limit"}
-_INPUT = {
-    "--cookies",
-    "--cookies-from-browser",
-    "--username",
-    "--password",
-    "--video-password",
-    "-u",
-    "-p",
-    "--user-agent",
-    "--referer",
-    "--add-header",
-    "--add-headers",
-}
+_INPUT = AUTH_OPTIONS | {"--user-agent", "--referer"}
 _ERRORS = {name: msg for msg, opts in _MANAGED.items() for name in opts}
+_CHECKED = _ERRORS.keys() | _FORMAT | _FORMAT_ID | _RATE | _INPUT
 
 
 @dataclass(frozen=True)
@@ -164,9 +153,8 @@ def review_arguments(
         if (
             flag.startswith("--")
             and len(flag) > 2
-            and flag not in _ERRORS
-            and flag not in _FORMAT | _FORMAT_ID | _RATE
-            and any(k.startswith(flag) for k in _ERRORS.keys() | _FORMAT | _FORMAT_ID | _RATE)
+            and flag not in _CHECKED
+            and any(k.startswith(flag) for k in _CHECKED)
         ):
             raise ValueError("Use full option names in Advanced so conflicts can be checked.")
         if flag in _ERRORS:
@@ -187,7 +175,7 @@ def review_arguments(
                 "--embed-infojson",
                 "--write-infojson",
             }
-            or re.match(r"^-[up].+", token)
+            or token.startswith(("-u", "-p", "-2"))
         ):
             raise ValueError(
                 "Remove custom sign-in and page export options for a private Firefox stream."

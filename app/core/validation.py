@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import re
-from pathlib import Path
 from urllib.parse import urlparse
 
 from app.constants import MAX_FILENAME_LEN, WINDOWS_RESERVED_NAMES
@@ -33,22 +32,29 @@ def validate_url(url: str) -> str:
     return cleaned
 
 
-def extract_urls_from_text(text: str) -> list[str]:
-    """Extract unique valid HTTP(S) URLs from multi-line or whitespace-delimited text."""
+def split_links(raw: str) -> tuple[list[str], int, int]:
+    """Return the batch's ordered links, duplicate count and invalid count."""
     seen: set[str] = set()
-    urls: list[str] = []
-    for line in (text or "").splitlines():
-        token = line.strip()
-        if not token:
+    valid: list[str] = []
+    bad = duplicates = 0
+    for line in raw.splitlines():
+        tokens = line.split()
+        # Also accept two copied URLs on the same line, never pieces of prose.
+        if len(tokens) > 1 and any(not t.lower().startswith(("http://", "https://")) for t in tokens):
+            bad += 1
             continue
-        try:
-            valid = validate_url(token)
-        except ValueError:
-            continue
-        if valid not in seen:
-            seen.add(valid)
-            urls.append(valid)
-    return urls
+        for text in tokens:
+            try:
+                link = validate_url(text)
+            except ValueError:
+                bad += 1
+                continue
+            if link in seen:
+                duplicates += 1
+                continue
+            valid.append(link)
+            seen.add(link)
+    return valid, duplicates, bad
 
 
 def sanitize_filename(
@@ -69,23 +75,6 @@ def sanitize_filename(
     if stem in WINDOWS_RESERVED_NAMES:
         cleaned = f"_{cleaned}"
     return cleaned
-
-
-def deduplicate_path(path: Path, reserved: set[Path] | None = None) -> Path:
-    """Append a numeric suffix if path already exists on disk or in reserved set."""
-    reserved_norm = {p.resolve() for p in reserved} if reserved else set()
-    resolved = path.resolve()
-    if not path.exists() and resolved not in reserved_norm:
-        return path
-    parent = path.parent
-    stem = path.stem
-    suffix = path.suffix
-    counter = 1
-    while True:
-        candidate = parent / f"{stem} ({counter}){suffix}"
-        if not candidate.exists() and candidate.resolve() not in reserved_norm:
-            return candidate
-        counter += 1
 
 
 def validate_clip_time(value: str) -> str:
@@ -193,20 +182,48 @@ def clip_seconds(value: str) -> float:
     return total
 
 
-_SECRET_OPTIONS = re.compile(
-    r"(?:^|\s)(?:--(?:add-headers?|cookies|cookies-from-browser|proxy|username|password|video-password|"
-    r"ap-password|client-certificate-password|twofactor|netrc-cmd|extractor-args)|-[up])(?:=|\s|$)"
-    r"|(?:[?&]|\b)(?:token|authorization|key|signature|sig|cookie)\s*[:=]",
+AUTH_OPTIONS = {
+    "--add-header",
+    "--add-headers",
+    "--cookies",
+    "--cookies-from-browser",
+    "--username",
+    "--password",
+    "--video-password",
+    "--ap-username",
+    "--ap-password",
+    "--twofactor",
+    "--netrc",
+    "--netrc-location",
+    "--netrc-cmd",
+    "--client-certificate",
+    "--client-certificate-key",
+    "--client-certificate-password",
+    "-n",
+    "-u",
+    "-p",
+    "-2",
+}
+_PRIVATE_OPTIONS = AUTH_OPTIONS | {"--proxy", "--geo-verification-proxy", "--extractor-args"}
+_PRIVATE_OPTION = re.compile(
+    r"""(?<!\S)["']?(?:-[up2]|(?:"""
+    + "|".join(map(re.escape, sorted(_PRIVATE_OPTIONS)))
+    + r""")(?=["'\s=]|$))"""
+)
+_SECRET_VALUE = re.compile(
+    r"\b(?:token|authorization|api[_-]?key|key|signature|sig|cookie|password)\s*[:=]"
+    r"|(?:https?|socks[45][ah]?)://[^\s/]+@",
     re.IGNORECASE,
 )
 
 
 def contains_secrets(raw: str) -> bool:
-    return bool(
-        _SECRET_OPTIONS.search(raw)
-        or re.search(r"(?:^|\s)-[pu]\S", raw)
-        or re.search(r"(?:https?|socks[45]h?)://[^\s/]+@", raw, re.IGNORECASE)
-    )
+    # Check the tokens yt-dlp will actually see, including quoted or split flags.
+    try:
+        text = " ".join(parse_extra_args(raw))
+    except ValueError:
+        text = raw
+    return bool(_PRIVATE_OPTION.search(text) or _SECRET_VALUE.search(text))
 
 
 def safe_origin(url: str) -> str:
@@ -221,17 +238,14 @@ def safe_origin(url: str) -> str:
 
 def redact_text(text: str) -> str:
     """Central display boundary for logs, errors and copied diagnostics."""
-    text = re.sub(r"(?i)\b(?:https?|socks[45]h?|ftp)://[^\s<>]+", lambda m: safe_origin(m[0]), text)
+    text = re.sub(r"(?i)\b(?:https?|socks[45][ah]?|ftp)://[^\s<>]+", lambda m: safe_origin(m[0]), text)
     text = re.sub(
         r"(?im)(?:cookie|authorization|x-api-key|set-cookie|proxy-authorization|referer)\s*[:=].*",
         "[private header]",
         text,
     )
-    text = re.sub(
-        r"(?im)(?:--(?:add-headers?|password|video-password|cookies|netrc-cmd|proxy|extractor-args)|-p)(?:\s|=).*",
-        "[private option]",
-        text,
-    )
+    if match := _PRIVATE_OPTION.search(text):
+        text = text[: match.start()] + "[private option]"
     return re.sub(r"(?i)(token|signature|api[_-]?key|password|sig)=\S+", r"\1=***", text)
 
 
@@ -241,67 +255,3 @@ def extract_domain_referer(url: str) -> str:
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return ""
     return f"{parsed.scheme}://{parsed.netloc}/"
-
-
-def redact_command_for_log(cmd: list[str]) -> str:
-    """Format a CLI command for logging while masking proxy passwords and cookies."""
-    masked: list[str] = []
-    redact_kind: str | None = None
-    for arg in cmd:
-        if redact_kind == "proxy":
-            masked.append(_mask_url_password(arg))
-            redact_kind = None
-            continue
-        if redact_kind == "header":
-            masked.append(_mask_cookie_header(arg))
-            redact_kind = None
-            continue
-        if redact_kind == "secret":
-            masked.append("***")
-            redact_kind = None
-            continue
-        if arg == "--proxy":
-            redact_kind = "proxy"
-            masked.append(arg)
-        elif arg.startswith("--proxy="):
-            masked.append(f"--proxy={_mask_url_password(arg.split('=', 1)[1])}")
-        elif arg in ("--add-headers", "--add-header"):
-            redact_kind = "header"
-            masked.append(arg)
-        elif arg.startswith(("--add-headers=", "--add-header=")):
-            flag, val = arg.split("=", 1)
-            masked.append(f"{flag}={_mask_cookie_header(val)}")
-        elif re.match(r"^-[pu].+", arg):
-            masked.append(arg[:2] + "***")
-        elif contains_secrets(arg):
-            flag, sep, _ = arg.partition("=")
-            if not arg.startswith("-"):
-                masked.append("***")
-            elif sep:
-                masked.append(flag + "=***")
-            else:
-                masked.append(flag)
-                redact_kind = "secret"
-        else:
-            masked.append(redact_text(arg))
-    return " ".join(masked)
-
-
-def _mask_cookie_header(header: str) -> str:
-    if header.lower().startswith("cookie:"):
-        return "Cookie:***"
-    return "[private header]"
-
-
-def _mask_url_password(url: str) -> str:
-    try:
-        parsed = urlparse(url)
-        port = f":{parsed.port}" if parsed.port else ""
-    except ValueError:
-        return "[invalid proxy]"
-    if not parsed.password:
-        return safe_origin(url)
-    user = parsed.username or ""
-    host = parsed.hostname or ""
-    auth = f"{user}:***@" if user else "***@"
-    return f"{parsed.scheme}://{auth}{host}{port}"

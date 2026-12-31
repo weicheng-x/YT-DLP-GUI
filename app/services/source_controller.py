@@ -122,7 +122,7 @@ class SourceController(QObject):
                 self._sniff.accept(self.cfg.close_capture_tab)
                 self._sniff = None
             title = self.capture.page_title or urlsplit(self.page).hostname or "Firefox video"
-            info = replace(info, title=title, description="", uploader="", raw_json={})
+            info = replace(info, title=title, description="", uploader="")
         self.info = info
         self.metadata.emit(info, self.capture)
         self.status.emit("ready", "")

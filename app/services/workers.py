@@ -55,15 +55,11 @@ class AnalyzeWorker(OperationWorker):
             if not isinstance(data, dict):
                 raise TypeError("No video metadata was returned.")
             info = parse_video_info(self.url, data)
-            if not (
-                info.video_formats or info.audio_formats or info.subtitles or info.raw_json.get("url")
-            ):
+            if not (info.video_formats or info.audio_formats or info.subtitles or info.has_direct_url):
                 raise ValueError("No playable streams or subtitles were found.")
             self.info = info
-            # A full extractor response contains expiring links and can be many MB.
-            self.info.raw_json = {"id": self.info.raw_json.get("id")}
             if self.captured:
-                self.info.raw_json = {}
+                self.info.media_id = ""
                 self.info.thumbnail_url = ""
         except Cancelled:
             self.error = "Analysis cancelled."

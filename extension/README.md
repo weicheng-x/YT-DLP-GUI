@@ -1,6 +1,6 @@
 # Sniff Stream for Firefox
 
-Use this optional companion with **YT-DLP-GUI v2.0.1**. It connects the desktop app to a private Firefox tab that you control. The v1 companion uses a different protocol and cannot pair with v2.
+Use this optional companion with **YT-DLP-GUI v2.1.0**. It connects the desktop app to a private Firefox tab that you control. The v1 companion uses a different protocol and cannot pair with v2.
 
 ## Set up Firefox
 

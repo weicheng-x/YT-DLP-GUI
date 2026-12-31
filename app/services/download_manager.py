@@ -46,10 +46,6 @@ class DownloadManager(QObject):
         self._timer.timeout.connect(self._tick_elapsed)
         self.set_max_concurrent(max_concurrent)
 
-    @property
-    def max_concurrent(self) -> int:
-        return self._limit
-
     def set_max_concurrent(self, limit: int) -> None:
         self._limit = max(MIN_CONCURRENT_DOWNLOADS, min(MAX_CONCURRENT_DOWNLOADS, limit))
         self._pump_queue()
@@ -83,36 +79,22 @@ class DownloadManager(QObject):
         return replace(req, output_path=str(target))
 
     def submit(self, req: DownloadRequest, title: str, tools: Tools) -> DownloadJob:
-        tools.check(req)
-        return self.enqueue(
-            req, title, describe(req), tools.ytdlp, tools.ffmpeg, tools.aria2c, tools.ffprobe
-        )
-
-    def enqueue(
-        self,
-        request: DownloadRequest,
-        title: str,
-        format_summary: str,
-        ytdlp_exe: str,
-        ffmpeg_exe: str = "",
-        aria2c_exe: str = "",
-        ffprobe_exe: str = "",
-    ) -> DownloadJob:
         if self._closing:
             raise ValueError("The queue is shutting down.")
+        tools.check(req)
         self._seq += 1
         key = f"job-{self._seq}"
-        req = self._reserve(request)
+        req = self._reserve(req)
         label = (
             title
             or req.title_hint
             or (Path(req.url).name if req.mode == "copy" else safe_origin(req.source_page or req.url))
         )
         job = DownloadJob(
-            key, req, redact_text(label), format_summary, progress=ProgressInfo(status="Queued")
+            key, req, redact_text(label), describe(req), progress=ProgressInfo(status="Queued")
         )
         self._jobs[key] = job
-        self._job_tools[key] = Tools(ytdlp_exe, ffmpeg_exe, ffprobe_exe, aria2c_exe)
+        self._job_tools[key] = tools
         self._queue.append(key)
         self.job_added.emit(job)
         self._pump_queue()
@@ -145,16 +127,6 @@ class DownloadManager(QObject):
         self._pump_queue()
         return True
 
-    def retry_job(
-        self,
-        job_id: str,
-        ytdlp_exe: str,
-        ffmpeg_exe: str = "",
-        aria2c_exe: str = "",
-        ffprobe_exe: str = "",
-    ) -> bool:
-        return self.retry(job_id, Tools(ytdlp_exe, ffmpeg_exe, ffprobe_exe, aria2c_exe))
-
     def retry_failed(self, tools: Tools) -> int:
         return sum(self.retry(j.job_id, tools) for j in self.jobs_list() if j.status == JobState.FAILED)
 
@@ -178,7 +150,6 @@ class DownloadManager(QObject):
         job = self.get_job(job_id)
         if job and job.status.terminal:
             del self._jobs[job_id]
-            self._job_tools.pop(job_id, None)
             self.job_removed.emit(job_id)
 
     def clear_finished(self) -> None:

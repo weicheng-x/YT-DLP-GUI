@@ -11,9 +11,11 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, Qt, QThread
 from PySide6.QtGui import QImage, QPainter
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QStyleOptionViewItem
+from PySide6.QtWidgets import QMessageBox, QStyleOptionViewItem
 
 from app.config import AppConfig
+from app.core.planner import Tools
+from app.core.validation import split_links
 from app.models import (
     AudioFormat,
     DownloadJob,
@@ -25,8 +27,9 @@ from app.models import (
     VideoFormat,
     VideoInfo,
 )
+from app.services.output import Conflict
 from app.services.process_utils import ProcessControl
-from app.ui.batch_dialog import BatchAddDialog, split_links
+from app.ui.batch_dialog import BatchAddDialog
 from app.ui.main_window import MainWindow
 from app.ui.queue_model import FIRST_BASELINE, ROW_HEIGHT, SECOND_BASELINE, action_rects
 
@@ -176,6 +179,20 @@ def test_two_ways_to_resolve_custom_options_preserve_other_flags(window, info):
     assert editor.quality.isEnabled() and not editor.request(URL).custom_format
 
 
+def test_analyze_preserves_custom_language_filter_until_an_exact_track_is_chosen(window, info):
+    window.options_tab.controls["preferred_sub_langs"].setEditText("all,-en")
+    editor = ready(window, info)
+    editor.mode.choose("subtitle")
+    request = editor.request(URL)
+    assert request.preferred_sub_langs == "all,-en" and request.subtitle is None
+    assert editor.submit.isEnabled()
+    editor.language.choose(info.subtitles[0])
+    assert editor.request(URL).subtitle == info.subtitles[0]
+    window.options_tab.controls["preferred_sub_langs"].setEditText("all,-.*")
+    assert not editor.submit.isEnabled()
+    assert "matching subtitle" in editor.problem.text()
+
+
 def test_same_url_late_analysis_is_ignored_and_released(window, qapp, monkeypatch):
     main = window.main_tab
     gate = threading.Event()
@@ -241,18 +258,62 @@ def test_clipboard_offer_preserves_current_draft(window, qapp):
         clipboard.assert_not_called()
 
 
+def test_quick_download_replacing_link_drops_private_options_and_clip(window):
+    main = window.main_tab
+    window.config.extra_args = "--retries 3"
+    main.url.setText(URL)
+    advanced = main.editor.advanced
+    advanced.extra.setText('"--add-header" "X-Example: secret"')
+    advanced.clip.setChecked(True)
+    advanced.start.setText("10")
+    advanced.thumbnail.setChecked(True)
+    main.url.setText("  " + URL + " ")
+    assert main.editor.request(URL).clip_enabled
+    assert advanced.save.isHidden()
+    main.url.setText("https://another.example.net/watch")
+    req = main.editor.request(main.source.page)
+    assert req.arguments == ("--retries", "3")
+    assert not req.clip_enabled and not req.clip_start and not req.download_thumbnail
+
+
+def test_activity_hides_private_options_and_preserves_ordinary_messages(window):
+    tab = window.options_tab
+    tab.append_log('ERROR: "--twofactor" secret')
+    tab.append_log("Downloading 2 files")
+    tab._flush()
+    text = tab.log_view.toPlainText()
+    assert "secret" not in text and "Downloading 2 files" in text
+
+
+def test_replace_dialog_discloses_all_conflicting_files(window, tmp_path, monkeypatch):
+    paths = tuple(tmp_path / f"Episode.{n}.srt" for n in range(8))
+    conflict = Conflict(paths)
+
+    def inspect(dialog):
+        assert "8 files" in dialog.text() and "2 more" in dialog.informativeText()
+        assert dialog.detailedText().splitlines() == list(map(str, paths))
+        assert "Replace all 8" in [b.text() for b in dialog.buttons()]
+        assert dialog.defaultButton().text() == "Keep both"
+        dialog.defaultButton().click()
+
+    monkeypatch.setattr(QMessageBox, "exec", inspect)
+    window._conflict(conflict)
+    assert conflict.resolved.is_set() and conflict.answer == "keep"
+
+
 def test_download_worker_lifecycle_and_double_delivery(window, qapp, monkeypatch):
     manager = window.download_manager
     monkeypatch.setattr(
         "app.services.execution.MediaOperation.run",
         lambda op: JobResult(JobState.DONE, "Done", ("one.mkv",)),
     )
-    job = manager.enqueue(DownloadRequest(URL, "folder"), "Item", "MKV", "yt-dlp")
+    tools = Tools.resolve(window.config)
+    job = manager.submit(DownloadRequest(URL, "folder"), "Item", tools)
     settle(qapp, lambda: not manager.has_active_jobs())
     assert job.status == JobState.DONE and job.artifacts == ("one.mkv",)
     manager._complete_attempt(job.job_id, job.attempt, JobResult(JobState.FAILED, "old"))
     assert job.status == JobState.DONE and not manager.findChildren(QThread)
-    assert manager.retry_job(job.job_id, "yt-dlp") is False
+    assert manager.retry(job.job_id, tools) is False
 
 
 class RecordingPainter(QPainter):
@@ -331,8 +392,7 @@ def test_queue_all_statuses_share_baselines_and_button_columns(window, qapp, wid
 
 
 def test_queue_bulk_actions_retry_only_failed_and_discard_private_links(window, qapp, monkeypatch):
-    from app.core.planner import Tools
-
+    tools = Tools.resolve(window.config)
     manager = window.download_manager
     states = iter(
         [JobState.DONE, JobState.CANCELLED, JobState.FAILED, JobState.WARNING, JobState.FAILED]
@@ -341,8 +401,8 @@ def test_queue_bulk_actions_retry_only_failed_and_discard_private_links(window, 
     monkeypatch.setattr(
         "app.services.execution.MediaOperation.run", lambda _: JobResult(next(states), "Result")
     )
-    jobs = [manager.enqueue(DownloadRequest(URL, "folder"), str(n), "test", "yt-dlp") for n in range(4)]
-    private = manager.enqueue(
+    jobs = [manager.submit(DownloadRequest(URL, "folder"), str(n), tools) for n in range(4)]
+    private = manager.submit(
         DownloadRequest(
             URL + "?token=abc",
             "folder",
@@ -353,8 +413,7 @@ def test_queue_bulk_actions_retry_only_failed_and_discard_private_links(window, 
             proxy="private",
         ),
         "captured",
-        "test",
-        "yt-dlp",
+        tools,
     )
     settle(qapp, lambda: not manager.has_active_jobs())
     assert private.status == JobState.FAILED
@@ -366,7 +425,7 @@ def test_queue_bulk_actions_retry_only_failed_and_discard_private_links(window, 
     monkeypatch.setattr(
         "app.services.execution.MediaOperation.run", lambda _: JobResult(JobState.DONE, "Done")
     )
-    assert manager.retry_failed(Tools("yt-dlp")) == 1
+    assert manager.retry_failed(tools) == 1
     job = jobs[2]
     assert job.attempt == 2
     manager._on_worker_progress(job.job_id, 1, ProgressInfo(status="late"))
@@ -374,4 +433,4 @@ def test_queue_bulk_actions_retry_only_failed_and_discard_private_links(window, 
     settle(qapp, lambda: not manager.has_active_jobs())
     assert job.status == JobState.DONE
     assert jobs[1].status == JobState.CANCELLED and jobs[3].status == JobState.WARNING
-    assert private.attempt == 1 and not manager.retry(private.job_id, Tools("yt-dlp"))
+    assert private.attempt == 1 and not manager.retry(private.job_id, tools)

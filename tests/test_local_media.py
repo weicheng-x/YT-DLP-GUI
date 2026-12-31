@@ -110,6 +110,49 @@ def dash_source(live_tools: Tools, tmp_path: Path, monkeypatch):
             thread.join(2)
 
 
+def test_empty_subtitle_cannot_report_success(live_tools: Tools, tmp_path: Path, dash_source):
+    source, url = dash_source
+    (source / "sample.mpd").write_text(
+        MANIFEST.replace("text/vtt", "application/x-subrip").replace("track.vtt", "track.srt"),
+        encoding="utf-8",
+    )
+    (source / "track.srt").write_text("1\n00:00:00,500 --> 00:00:01,500\n\n", encoding="utf-8")
+    dest = tmp_path / "Downloads"
+    opts = DownloadOptions(str(dest), mode="subtitle")
+    req = plan_download(AppConfig(use_temp_dir=False), opts, url)
+    result = MediaOperation(req, live_tools, ProcessControl(), lambda _: None, lambda _: None).run()
+    assert result.state == JobState.FAILED and "subtitle" in result.message
+    assert not result.files and not list(dest.glob("*.srt"))
+
+
+def test_language_exclusion_and_clipped_subtitles_only(live_tools: Tools, tmp_path: Path, dash_source):
+    source, url = dash_source
+    english = """  <AdaptationSet contentType="text" mimeType="text/vtt" lang="en">
+    <Representation id="s2" bandwidth="256"><BaseURL>eng.vtt</BaseURL></Representation>
+  </AdaptationSet>
+"""
+    (source / "sample.mpd").write_text(
+        MANIFEST.replace(
+            '  <AdaptationSet contentType="text"', english + '  <AdaptationSet contentType="text"'
+        ),
+        encoding="utf-8",
+    )
+    (source / "eng.vtt").write_text(
+        "WEBVTT\n\n00:00:00.100 --> 00:00:01.900\nEnglish test\n\n", encoding="utf-8"
+    )
+    dest = tmp_path / "Downloads"
+    opts = DownloadOptions(
+        str(dest), mode="subtitle", name="A.B", language="all,-en", clip=True, start="0.2", end="1.2"
+    )
+    req = plan_download(AppConfig(use_temp_dir=False), opts, url)
+    result = MediaOperation(req, live_tools, ProcessControl(), lambda _: None, lambda _: None).run()
+    assert result.state == JobState.DONE, result
+    subtitle = dest / "A.B.ja.srt"
+    assert result.files == (str(subtitle),) and set(dest.iterdir()) == {subtitle}
+    text = subtitle.read_text(encoding="utf-8-sig")
+    assert "日本語" in text and "00:00:00,000 --> 00:00:01,000" in text
+
+
 @pytest.mark.parametrize("captions,suffix", [("separate", ".srt"), ("external", ".vtt")])
 def test_separate_subtitles_on_source_without_sponsor_segments(
     live_tools: Tools, tmp_path: Path, dash_source, captions, suffix
@@ -137,6 +180,8 @@ def test_local_dash_download_and_windows_copy(live_tools: Tools, tmp_path: Path,
     dest = tmp_path / "Downloads"
 
     def packet_hash(path: Path, kind: str):
+        # Map just one stream. FFmpeg's streamhash report can also include the
+        # container time base, which legitimately changes when remuxing to MKV.
         return control.run(
             [
                 tools.ffmpeg,
@@ -149,7 +194,7 @@ def test_local_dash_download_and_windows_copy(live_tools: Tools, tmp_path: Path,
                 "-c",
                 "copy",
                 "-f",
-                "streamhash",
+                "hash",
                 "-hash",
                 "sha256",
                 "-",

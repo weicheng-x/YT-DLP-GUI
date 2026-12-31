@@ -64,7 +64,7 @@ def benchmark(ffmpeg: str, root: Path, rounds: int) -> None:
             "-c",
             "copy",
             "-f",
-            "streamhash",
+            "hash",
             "-hash",
             "sha256",
             "-",

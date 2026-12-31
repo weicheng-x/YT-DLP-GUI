@@ -9,6 +9,7 @@ from unittest.mock import patch
 from PySide6.QtWidgets import QApplication
 
 from app.config import AppConfig
+from app.core.planner import Tools
 from app.models import DownloadRequest, JobResult, JobState
 from app.services.download_manager import DownloadManager
 
@@ -60,6 +61,16 @@ def test_app_config_handles_corrupted_json(tmp_path: Path) -> None:
         assert isinstance(loaded, AppConfig)
 
 
+def test_private_options_in_old_defaults_require_review_and_are_not_resaved() -> None:
+    path = AppConfig.config_file_path()
+    path.parent.mkdir()
+    path.write_text(json.dumps({"config_version": 3, "extra_args": '"--password" secret'}))
+    cfg = AppConfig.load()
+    assert cfg.review_imported_args
+    assert cfg.save()
+    assert json.loads(path.read_text())["extra_args"] == ""
+
+
 def test_download_manager_concurrency_deduplication_and_cancel(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
     assert app is not None
@@ -81,15 +92,15 @@ def test_download_manager_concurrency_deduplication_and_cancel(tmp_path: Path) -
         req1 = DownloadRequest(
             url="https://example.com/1",
             output_path=str(tmp_path / "same.mkv"),
-            force_overwrite=True,
         )
         req2 = DownloadRequest(
             url="https://example.com/2",
             output_path=str(tmp_path / "same.mkv"),
-            force_overwrite=True,
         )
-        job1 = manager.enqueue(req1, "Video 1", "1080p", "yt-dlp")
-        job2 = manager.enqueue(req2, "Video 2", "1080p", "yt-dlp")
+        tools = Tools("yt-dlp", "ffmpeg", "ffprobe", "aria2c")
+        job1 = manager.submit(req1, "Video 1", tools)
+        job2 = manager.submit(req2, "Video 2", tools)
+        assert manager._job_tools[job2.job_id] == tools
 
         # Slot 1 active, slot 2 queued
         assert started_jobs == [job1.job_id]
@@ -102,7 +113,7 @@ def test_download_manager_concurrency_deduplication_and_cancel(tmp_path: Path) -
         # Cancel queued job2
         manager.cancel_job(job2.job_id)
         assert job2.status == "Cancelled"
-        assert manager.retry_job(job2.job_id, "yt-dlp") is True
+        assert manager.retry(job2.job_id, tools) is True
         assert job2.status == "Queued"
 
         # Finish job1 -> job2 should immediately start

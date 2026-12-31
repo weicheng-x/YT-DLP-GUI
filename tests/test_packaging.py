@@ -11,6 +11,15 @@ from app import __version__
 from tools import build_release as build
 
 
+def test_setup_guides_point_to_the_current_release():
+    desktop = (build.ROOT / "README.md").read_text(encoding="utf-8")
+    companion = (build.ROOT / "extension" / "README.md").read_text(encoding="utf-8")
+    assert f"/releases/download/v{__version__}/{build.WINDOWS}" in desktop
+    assert f"/releases/tag/v{__version__}" in desktop
+    assert f"dist/v{__version__}/" in desktop
+    assert f"YT-DLP-GUI v{__version__}" in companion
+
+
 def test_packages_are_allowlisted_and_rebuild_preserves_settings(tmp_path: Path):
     staging = tmp_path / "staging"
     staging.mkdir()

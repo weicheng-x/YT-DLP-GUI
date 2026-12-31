@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "YT-DLP-GUI Stream Sniffer",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Send a selected media stream from one private Firefox tab to the local yt-dlp GUI.",
   "browser_specific_settings": {
     "gecko": {

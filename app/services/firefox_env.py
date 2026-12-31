@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import logging
 import os
 import subprocess
@@ -16,11 +15,10 @@ from app.services.process_utils import creation_flags
 logger = logging.getLogger(__name__)
 
 
-def check_firefox_impersonate_support(ytdlp_exe: str) -> tuple[bool, bool]:
-    """Return (curl_cffi_installed, ytdlp_firefox_impersonate_ready)."""
-    curl_cffi_installed = importlib.util.find_spec("curl_cffi") is not None
+def check_firefox_impersonate_support(ytdlp_exe: str) -> bool:
+    """Check the selected yt-dlp installation, which has its own dependencies."""
     if not ytdlp_exe:
-        return curl_cffi_installed, False
+        return False
     try:
         proc = subprocess.run(
             [ytdlp_exe, "--ignore-config", "--list-impersonate-targets"],
@@ -33,13 +31,18 @@ def check_firefox_impersonate_support(ytdlp_exe: str) -> tuple[bool, bool]:
             creationflags=creation_flags(),
             check=False,
         )
-        for line in (proc.stdout or "").splitlines():
-            lowered = line.lower()
-            if "firefox" in lowered and "curl_cffi" in lowered and "unavailable" not in lowered:
-                return curl_cffi_installed, True
+        if proc.returncode:
+            return False
+        for line in proc.stdout.lower().splitlines():
+            if (
+                line.lstrip().startswith("firefox")
+                and "curl_cffi" in line
+                and "unavailable" not in line
+            ):
+                return True
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("Failed to query impersonate targets: %s", exc)
-    return curl_cffi_installed, False
+    return False
 
 
 def find_firefox_profiles() -> list[Path]:
@@ -109,18 +112,17 @@ def is_firefox_db_locked(profiles: list[Path]) -> bool:
 
 
 def probe_firefox_env(ytdlp_exe: str) -> FirefoxEnvStatus:
-    """Inspect curl_cffi, yt-dlp impersonation support, and Firefox cookie lock state."""
-    curl_installed, impersonate_ready = check_firefox_impersonate_support(ytdlp_exe)
+    """Inspect yt-dlp impersonation support and Firefox cookie lock state."""
+    impersonate_ready = check_firefox_impersonate_support(ytdlp_exe)
     profiles = find_firefox_profiles()
     profile_found = bool(profiles)
     db_locked = is_firefox_db_locked(profiles)
 
     warnings: list[str] = []
-    if not impersonate_ready:
-        if not curl_installed:
-            warnings.append("curl_cffi is not installed (needed for --impersonate firefox).")
-        else:
-            warnings.append("yt-dlp does not report Firefox curl_cffi impersonation support.")
+    if not ytdlp_exe:
+        warnings.append("Select or install yt-dlp in Settings → Tools to check Firefox support.")
+    elif not impersonate_ready:
+        warnings.append("The selected yt-dlp does not report Firefox support through curl_cffi.")
     if not profile_found:
         warnings.append("No Firefox profile with cookies.sqlite was found.")
     elif db_locked:
@@ -131,11 +133,10 @@ def probe_firefox_env(ytdlp_exe: str) -> FirefoxEnvStatus:
     detail = (
         " ".join(warnings)
         if warnings
-        else "Ready — Firefox impersonation (curl_cffi) available; cookie DB unlocked."
+        else "Ready — yt-dlp supports Firefox impersonation and the cookie database is available."
     )
     return FirefoxEnvStatus(
         impersonate_ready=impersonate_ready,
-        curl_cffi_installed=curl_installed,
         firefox_profile_found=profile_found,
         firefox_db_locked=db_locked,
         detail=detail,

@@ -11,12 +11,11 @@ import pytest
 from app.config import AppConfig
 from app.core.arguments import review_arguments
 from app.core.command_builder import build_download_command
-from app.core.planner import DownloadOptions, Tools, choose_subtitle, plan_download
+from app.core.planner import DownloadOptions, Tools, matching_subtitles, plan_download
 from app.core.preview import preview
 from app.core.progress_parser import apply_aria2_line, detect_stream_stage
 from app.core.validation import (
     parse_extra_args,
-    redact_command_for_log,
     redact_text,
     validate_proxy_url,
     validate_rate_limit,
@@ -88,9 +87,9 @@ def test_manual_caps_and_track_selection(tmp_path):
 
 def test_manual_and_generated_captions(tmp_path):
     data = info()
-    assert choose_subtitle(data.subtitles, "auto") == data.subtitles[0]
-    assert choose_subtitle(data.subtitles, "en") is None
-    assert choose_subtitle(data.subtitles, "en", True) == data.subtitles[1]
+    assert matching_subtitles(data.subtitles, "auto") == [data.subtitles[0]]
+    assert matching_subtitles(data.subtitles, "en") == []
+    assert matching_subtitles(data.subtitles, "en", True) == [data.subtitles[1]]
     opts = DownloadOptions(str(tmp_path), subtitle=data.subtitles[1], sidecar=True)
     req = plan_download(AppConfig(), opts, URL, data)
     cmd = build_download_command("tool", req)
@@ -107,6 +106,46 @@ def test_manual_and_generated_captions(tmp_path):
         plan_download(
             AppConfig(), replace(opts, mode="subtitle", subtitle=None, language="zh"), URL, data
         )
+
+
+@pytest.mark.parametrize(
+    "selector,expected",
+    [
+        ("all,-en", ["ja"]),
+        ("en, -en, ja", ["ja"]),
+        ("all,-e.*", ["ja"]),
+        ("-en,all", ["en", "ja"]),
+        ("all,-en,en", ["ja", "en"]),
+        ("all,-.*", []),
+        ("en,JA", ["en", "ja"]),
+    ],
+)
+def test_subtitle_filters_respect_order_and_exclusions(selector, expected):
+    tracks = [SubtitleFormat("en", is_auto=True), SubtitleFormat("ja"), SubtitleFormat("en")]
+    matches = matching_subtitles(tracks, selector, True)
+    assert [s.lang for s in matches] == expected and not any(s.is_auto for s in matches)
+
+
+def test_multi_language_preview_and_permanent_captions(tmp_path):
+    data = info()
+    data.subtitles = [SubtitleFormat("zh-Hans"), SubtitleFormat("zh-Hant"), SubtitleFormat("en")]
+    opts = DownloadOptions(str(tmp_path), language="zh.*", sidecar=True)
+    result = preview(opts, AppConfig(), data)
+    assert "2 SRT tracks" in result.detail
+    assert result.sidecar == "Clip.zh-Hans.srt  + 1 more"
+    only = preview(replace(opts, mode="subtitle", captions="separate"), AppConfig(), data)
+    assert only.filename == result.sidecar and only.detail == "2 SRT files"
+    assert preview(replace(opts, language="all,-zh.*"), AppConfig(), data).sidecar == "Clip.en.srt"
+    with pytest.raises(ValueError, match="one subtitle language"):
+        plan_download(AppConfig(), replace(opts, captions="burn"), URL, data)
+
+
+def test_invalid_language_filter_has_an_actionable_error(tmp_path):
+    for pattern in ("all,-[", "en{1000000000000000}"):
+        opts = DownloadOptions(str(tmp_path), language=pattern)
+        assert matching_subtitles(info().subtitles, pattern) == []
+        with pytest.raises(ValueError, match="language pattern"):
+            plan_download(AppConfig(), opts, URL, info())
 
 
 @pytest.mark.parametrize(
@@ -213,6 +252,12 @@ def test_arguments_windows_paths_empty_and_conflict(tmp_path):
         "--config-locations x",
         "--force-overwrites",
         "--cookies secrets.txt",
+        "--twofactor 123456",
+        "-2123456",
+        "--ap-password dummy",
+        "--client-certificate-key file",
+        "--netrc",
+        "--pass dummy",
         "--load-info-json name",
         "--alias x y",
         "--retries 3 https://media.example.org/video",
@@ -230,16 +275,13 @@ def test_invalid_ports_rates_and_displayed_secrets():
     with pytest.raises(ValueError):
         validate_rate_limit("0M")
     assert "secret" not in redact_text("https://abc.example/path/secret?token=secret Cookie: secret")
-    cmd = [
-        "tool",
-        "--add-headers",
-        "Authorization: secret",
+    for item in (
+        "--add-headers Authorization: secret",
         "--password=secret",
         "-psecret",
-        "--",
         "https://a.org/x?x=secret",
-    ]
-    assert "secret" not in redact_command_for_log(cmd)
+    ):
+        assert "secret" not in redact_text(item)
     progress = ProgressInfo()
     assert apply_aria2_line("[#a 1MiB/5MiB(20%) CN:1 DL:2.5MiB ETA:1s]", progress)
     assert progress.speed_bytes == 2.5 * 2**20
@@ -271,11 +313,12 @@ def test_config_migration_does_not_mutate_old_install(tmp_path, monkeypatch):
     ):
         cfg = AppConfig.load()
         assert cfg.review_imported_args and cfg.default_container == "mp4"
-        assert cfg.caption_mode == "off" and not cfg.force_overwrite and cfg.collision == "keep"
+        assert cfg.caption_mode == "off" and cfg.collision == "keep"
         assert cfg.max_concurrent_downloads == 6
         cfg.proxy = "http://user:secret@host:8000"
         cfg.extra_args = "--add-headers 'Cookie: secret'"
         assert cfg.save()
+        assert not {"force_overwrite", "embed_subtitles"}.intersection(json.loads(new.read_text()))
         assert "secret" not in new.read_text() and old.read_text() == data
         before = new.read_bytes()
         with patch("app.config.os.replace", side_effect=OSError("disk full")):

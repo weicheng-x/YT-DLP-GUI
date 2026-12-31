@@ -1,17 +1,15 @@
-"""Tests for URL validation, filename sanitization, deduplication, and log redaction."""
+"""Tests for URL validation, filename sanitization, batch links and log redaction."""
 
 from __future__ import annotations
-
-from pathlib import Path
 
 import pytest
 
 from app.core.validation import (
-    deduplicate_path,
-    extract_urls_from_text,
+    contains_secrets,
     parse_extra_args,
-    redact_command_for_log,
+    redact_text,
     sanitize_filename,
+    split_links,
     validate_clip_time,
     validate_proxy_url,
     validate_rate_limit,
@@ -20,7 +18,9 @@ from app.core.validation import (
 
 
 def test_validate_url_valid_and_invalid() -> None:
-    assert validate_url("  https://tver.jp/episodes/eps5ywfigm  ") == "https://tver.jp/episodes/eps5ywfigm"
+    assert (
+        validate_url("  https://tver.jp/episodes/eps5ywfigm  ") == "https://tver.jp/episodes/eps5ywfigm"
+    )
     with pytest.raises(ValueError):
         validate_url("")
     with pytest.raises(ValueError):
@@ -31,7 +31,7 @@ def test_validate_url_valid_and_invalid() -> None:
         validate_url("https://example.com/has space")
 
 
-def test_extract_urls_from_text_deduplicates_and_filters() -> None:
+def test_batch_links_deduplicate_and_filter() -> None:
     raw = (
         "https://tver.jp/episodes/a\n"
         "not-a-url\n"
@@ -39,28 +39,16 @@ def test_extract_urls_from_text_deduplicates_and_filters() -> None:
         "https://tver.jp/episodes/a\n"
         "--bad-flag\n"
     )
-    assert extract_urls_from_text(raw) == [
-        "https://tver.jp/episodes/a",
-        "https://tver.jp/episodes/b",
-    ]
+    assert split_links(raw) == (["https://tver.jp/episodes/a", "https://tver.jp/episodes/b"], 1, 2)
 
 
 def test_sanitize_filename_handles_reserved_and_length() -> None:
     assert sanitize_filename("CON") == "_CON"
     assert sanitize_filename("nul.txt") == "_nul.txt"
-    assert sanitize_filename('a<b>c:d/e\\f|g?h*i') == "a_b_c_d_e_f_g_h_i"
+    assert sanitize_filename("a<b>c:d/e\\f|g?h*i") == "a_b_c_d_e_f_g_h_i"
     assert sanitize_filename("   ...  ", fallback="untitled") == "untitled"
     long_title = "x" * 250
     assert len(sanitize_filename(long_title)) <= 160
-
-
-def test_deduplicate_path(tmp_path: Path) -> None:
-    target = tmp_path / "video.mkv"
-    assert deduplicate_path(target) == target
-    target.write_text("existing", encoding="utf-8")
-    assert deduplicate_path(target) == tmp_path / "video (1).mkv"
-    reserved = {tmp_path / "video (1).mkv"}
-    assert deduplicate_path(target, reserved=reserved) == tmp_path / "video (2).mkv"
 
 
 def test_validate_clip_time_and_rate_and_proxy() -> None:
@@ -83,8 +71,28 @@ def test_validate_clip_time_and_rate_and_proxy() -> None:
 def test_parse_extra_args_strips_quotes_and_redacts_proxy() -> None:
     args = parse_extra_args('--user-agent "Mozilla/5.0" --geo-bypass')
     assert args == ["--user-agent", "Mozilla/5.0", "--geo-bypass"]
-    redacted = redact_command_for_log(
-        ["yt-dlp", "--proxy", "http://alice:s3cr3t@127.0.0.1:8080", "--", "https://tver.jp"]
-    )
-    assert "s3cr3t" not in redacted
-    assert "alice:***@127.0.0.1:8080" in redacted
+    assert not contains_secrets('--user-agent "Mozilla/5.0" --geo-bypass')
+    for scheme in ("http", "socks4a", "socks5h"):
+        proxy = f"{scheme}://alice:s3cr3t@127.0.0.1:8080"
+        assert contains_secrets(proxy)
+        assert "alice" not in redact_text(proxy) and "s3cr3t" not in redact_text(proxy)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '"--password" secret',
+        "'--ap-username=secret'",
+        "--ap-password secret",
+        "--client-certificate-password=secret",
+        "--twofactor secret",
+        "-2secret",
+        '"-psecret"',
+        "-u secret",
+        '--add-headers "X-Example: secret"',
+        '--cookies-from-browser "firefox:secret"',
+    ],
+)
+def test_private_arguments_stay_out_of_defaults_and_logs(raw: str) -> None:
+    assert contains_secrets(raw)
+    assert "secret" not in redact_text("ERROR: " + raw)
